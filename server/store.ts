@@ -1,0 +1,576 @@
+import fs from 'fs';
+import path from 'path';
+import crypto from 'crypto';
+import * as XLSX from 'xlsx';
+import { SOURCE_DIRECTORY } from '../src/data/sourceRegistry.ts';
+import type {
+  BatchLevel,
+  Department,
+  ExamCategory,
+  QuestionItem,
+  QuestionStats,
+  QuestionType,
+  SourceType,
+} from '../src/types/question.ts';
+import { SEED_QUESTIONS } from './seedData.ts';
+import { normalizeQuestionTaxonomy } from './taxonomy.ts';
+
+const DATA_DIR = path.resolve(process.cwd(), 'data');
+const DB_FILE = path.join(DATA_DIR, 'questions.json');
+
+let startupNormalized = false;
+
+function ensureDb(): void {
+  if (!fs.existsSync(DATA_DIR)) {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+  }
+  if (!fs.existsSync(DB_FILE)) {
+    const initial = SEED_QUESTIONS.map((q) => normalizeQuestionTaxonomy(q));
+    fs.writeFileSync(DB_FILE, JSON.stringify(initial, null, 2), 'utf-8');
+  }
+}
+
+export function canonicalizePromptText(text: string): string {
+  return text
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
+    .replace(/^(?:প্রশ্ন\s*[:\-]?\s*)?[০-৯\d]+[।.)\]:\-]+\s*/u, '')
+    .replace(/[.,।?!;:'"“”‘’()\[\]{}]+/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
+export function normalizeForDedupe(
+  q: Pick<QuestionItem, 'type' | 'questionText' | 'stem' | 'writtenPrompt' | 'options'>
+): string {
+  const body =
+    q.type === 'MCQ'
+      ? (q.questionText ?? '')
+      : q.type === 'CQ'
+        ? (q.stem ?? '')
+        : (q.writtenPrompt ?? '');
+  const canon = canonicalizePromptText(body);
+  if (q.type === 'MCQ' && canon.length < 32 && Array.isArray(q.options) && q.options.length > 0) {
+    const opts = q.options
+      .map((o) => canonicalizePromptText(String(o)))
+      .sort()
+      .join('|');
+    return `${q.type}|${canon}|${opts}`;
+  }
+  return `${q.type}|${canon}`;
+}
+
+function readRawQuestions(): QuestionItem[] {
+  ensureDb();
+  try {
+    const raw = fs.readFileSync(DB_FILE, 'utf-8');
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as QuestionItem[]) : [];
+  } catch {
+    return [...SEED_QUESTIONS];
+  }
+}
+
+export function writeQuestions(items: QuestionItem[]): void {
+  ensureDb();
+  const tmpFile = `${DB_FILE}.tmp`;
+  fs.writeFileSync(tmpFile, JSON.stringify(items, null, 2), 'utf-8');
+  fs.renameSync(tmpFile, DB_FILE);
+}
+
+export function normalizeAndDedupeAll(): {
+  beforeCount: number;
+  afterCount: number;
+  removedDuplicates: number;
+  normalizedCount: number;
+} {
+  const raw = readRawQuestions();
+  const beforeCount = raw.length;
+  const dedupedMap = new Map<string, QuestionItem>();
+  let normalizedCount = 0;
+
+  for (const item of raw) {
+    const normalized = normalizeQuestionTaxonomy(item);
+    if (
+      normalized.batch !== item.batch ||
+      normalized.department !== item.department ||
+      normalized.subject !== item.subject ||
+      normalized.year !== item.year
+    ) {
+      normalizedCount++;
+    }
+    const key = normalizeForDedupe(normalized);
+    const existing = dedupedMap.get(key);
+    if (!existing) {
+      dedupedMap.set(key, normalized);
+    } else {
+      // Keep the richer copy (with explanation/verified/sourceUrl)
+      const existingScore =
+        (existing.explanation ? 2 : 0) +
+        (existing.verified ? 2 : 0) +
+        (existing.sourceUrl ? 1 : 0);
+      const nextScore =
+        (normalized.explanation ? 2 : 0) +
+        (normalized.verified ? 2 : 0) +
+        (normalized.sourceUrl ? 1 : 0);
+      if (nextScore > existingScore) {
+        dedupedMap.set(key, normalized);
+      }
+    }
+  }
+
+  const next = Array.from(dedupedMap.values());
+  const removedDuplicates = beforeCount - next.length;
+  if (removedDuplicates > 0 || normalizedCount > 0) {
+    writeQuestions(next);
+  }
+  startupNormalized = true;
+
+  return {
+    beforeCount,
+    afterCount: next.length,
+    removedDuplicates,
+    normalizedCount,
+  };
+}
+
+export function readQuestions(): QuestionItem[] {
+  const raw = readRawQuestions();
+  if (!startupNormalized || raw.some((q) => !q.batch || !q.department)) {
+    normalizeAndDedupeAll();
+    return readRawQuestions();
+  }
+  return raw;
+}
+
+export interface QuestionFilter {
+  batch?: BatchLevel | 'ALL';
+  department?: Department | 'ALL';
+  level?: ExamCategory | 'ALL';
+  type?: QuestionType | 'ALL';
+  subject?: string;
+  board?: string;
+  year?: number | 'ALL';
+  search?: string;
+}
+
+const BATCH_SORT_ORDER: Record<BatchLevel, number> = { HSC: 0, SSC: 1 };
+const DEPT_SORT_ORDER: Record<Department, number> = {
+  Science: 0,
+  Arts: 1,
+  Commerce: 2,
+  Common: 3,
+};
+
+export function queryQuestions(filter: QuestionFilter = {}): QuestionItem[] {
+  const all = readQuestions();
+  const searchLower = filter.search?.trim().toLowerCase() ?? '';
+
+  return all
+    .filter((q) => {
+      if (filter.batch && filter.batch !== 'ALL' && q.batch !== filter.batch) return false;
+      if (filter.department && filter.department !== 'ALL' && q.department !== filter.department)
+        return false;
+      if (filter.level && filter.level !== 'ALL' && q.level !== filter.level) return false;
+      if (filter.type && filter.type !== 'ALL' && q.type !== filter.type) return false;
+      if (filter.subject && filter.subject !== 'ALL' && q.subject !== filter.subject) return false;
+      if (filter.board && filter.board !== 'ALL' && q.board !== filter.board) return false;
+      if (filter.year && filter.year !== 'ALL' && q.year !== Number(filter.year)) return false;
+      if (searchLower) {
+        const hay = [
+          q.batch ?? '',
+          q.department ?? '',
+          q.level,
+          q.subject,
+          q.chapter,
+          q.board,
+          String(q.year),
+          q.questionText ?? '',
+          q.stem ?? '',
+          q.writtenPrompt ?? '',
+          q.writtenAnswer ?? '',
+          ...(q.options ?? []),
+          ...(q.subQuestions?.map((s) => `${s.prompt} ${s.answer}`) ?? []),
+        ]
+          .join(' ')
+          .toLowerCase();
+        if (!hay.includes(searchLower)) return false;
+      }
+      return true;
+    })
+    .sort((a, b) => {
+      const bDiff =
+        (BATCH_SORT_ORDER[a.batch ?? 'HSC'] ?? 9) - (BATCH_SORT_ORDER[b.batch ?? 'HSC'] ?? 9);
+      if (bDiff !== 0) return bDiff;
+      const dDiff =
+        (DEPT_SORT_ORDER[a.department ?? 'Common'] ?? 9) -
+        (DEPT_SORT_ORDER[b.department ?? 'Common'] ?? 9);
+      if (dDiff !== 0) return dDiff;
+      const sDiff = a.subject.localeCompare(b.subject);
+      if (sDiff !== 0) return sDiff;
+      if (b.year !== a.year) return b.year - a.year;
+      return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+    });
+}
+
+export function saveQuestions(incoming: Omit<QuestionItem, 'id' | 'createdAt'>[]): {
+  added: QuestionItem[];
+  skippedDuplicates: number;
+  total: number;
+} {
+  const existing = readQuestions();
+  const seen = new Set(existing.map(normalizeForDedupe));
+  const added: QuestionItem[] = [];
+  let skippedDuplicates = 0;
+
+  for (const rawItem of incoming) {
+    const normalized = normalizeQuestionTaxonomy(rawItem);
+    const key = normalizeForDedupe(normalized);
+    if (seen.has(key)) {
+      skippedDuplicates += 1;
+      continue;
+    }
+    seen.add(key);
+    const created: QuestionItem = {
+      ...normalized,
+      id: `q-${crypto.randomUUID().slice(0, 10)}`,
+      createdAt: new Date().toISOString(),
+    };
+    added.push(created);
+  }
+
+  if (added.length > 0) {
+    const next = [...added, ...existing];
+    writeQuestions(next);
+    return { added, skippedDuplicates, total: next.length };
+  }
+
+  return { added, skippedDuplicates, total: existing.length };
+}
+
+export function updateQuestion(id: string, patch: Partial<QuestionItem>): QuestionItem | null {
+  const all = readQuestions();
+  const idx = all.findIndex((q) => q.id === id);
+  if (idx === -1) return null;
+  const updated = normalizeQuestionTaxonomy({
+    ...all[idx],
+    ...patch,
+    id: all[idx].id,
+    createdAt: all[idx].createdAt,
+  });
+  all[idx] = updated;
+  writeQuestions(all);
+  return updated;
+}
+
+export function deleteQuestion(id: string): boolean {
+  const all = readQuestions();
+  const next = all.filter((q) => q.id !== id);
+  if (next.length === all.length) return false;
+  writeQuestions(next);
+  return true;
+}
+
+export function getQuestionStats(): QuestionStats {
+  const all = readQuestions();
+  const subjectMap = new Map<string, number>();
+  const boardMap = new Map<string, number>();
+  const byBatch: Record<BatchLevel, number> = {
+    HSC: 0,
+    SSC: 0,
+  };
+  const byDepartment: Record<Department, number> = {
+    Science: 0,
+    Arts: 0,
+    Commerce: 0,
+    Common: 0,
+  };
+  const byCategory: Record<ExamCategory, number> = {
+    SSC: 0,
+    HSC: 0,
+    Medical: 0,
+    Engineering: 0,
+    DU: 0,
+    RU_CU: 0,
+    Agri: 0,
+    GST: 0,
+  };
+  const bySource: Record<SourceType, number> = {
+    seed: 0,
+    url_scrape: 0,
+    web_harvest: 0,
+    raw_parse: 0,
+    image_ocr: 0,
+  };
+
+  let mcqCount = 0;
+  let cqCount = 0;
+  let writtenCount = 0;
+
+  for (const q of all) {
+    const batch = q.batch ?? (q.level === 'SSC' ? 'SSC' : 'HSC');
+    const dept = q.department ?? 'Common';
+    byBatch[batch] = (byBatch[batch] ?? 0) + 1;
+    byDepartment[dept] = (byDepartment[dept] ?? 0) + 1;
+    byCategory[q.level] = (byCategory[q.level] ?? 0) + 1;
+
+    if (q.type === 'MCQ') mcqCount++;
+    else if (q.type === 'CQ') cqCount++;
+    else writtenCount++;
+
+    bySource[q.sourceType] = (bySource[q.sourceType] ?? 0) + 1;
+    subjectMap.set(q.subject, (subjectMap.get(q.subject) ?? 0) + 1);
+    boardMap.set(q.board, (boardMap.get(q.board) ?? 0) + 1);
+  }
+
+  return {
+    total: all.length,
+    byBatch,
+    byDepartment,
+    byCategory,
+    mcqCount,
+    cqCount,
+    writtenCount,
+    bySubject: Array.from(subjectMap.entries())
+      .map(([subject, total]) => ({ subject, total }))
+      .sort((a, b) => b.total - a.total),
+    byBoard: Array.from(boardMap.entries())
+      .map(([board, count]) => ({ board, count }))
+      .sort((a, b) => b.count - a.count),
+    bySource,
+  };
+}
+
+function toSpreadsheetRow(q: QuestionItem) {
+  const prompt =
+    q.type === 'MCQ'
+      ? q.questionText ?? ''
+      : q.type === 'CQ'
+        ? q.stem ?? ''
+        : q.writtenPrompt ?? '';
+
+  const optA =
+    q.type === 'MCQ'
+      ? q.options?.[0] ?? ''
+      : q.type === 'CQ'
+        ? `ক (${q.subQuestions?.[0]?.marks ?? 1}): ${q.subQuestions?.[0]?.prompt ?? ''}`
+        : '';
+  const optB =
+    q.type === 'MCQ'
+      ? q.options?.[1] ?? ''
+      : q.type === 'CQ'
+        ? `খ (${q.subQuestions?.[1]?.marks ?? 2}): ${q.subQuestions?.[1]?.prompt ?? ''}`
+        : '';
+  const optC =
+    q.type === 'MCQ'
+      ? q.options?.[2] ?? ''
+      : q.type === 'CQ'
+        ? `গ (${q.subQuestions?.[2]?.marks ?? 3}): ${q.subQuestions?.[2]?.prompt ?? ''}`
+        : '';
+  const optD =
+    q.type === 'MCQ'
+      ? q.options?.[3] ?? ''
+      : q.type === 'CQ'
+        ? `ঘ (${q.subQuestions?.[3]?.marks ?? 4}): ${q.subQuestions?.[3]?.prompt ?? ''}`
+        : '';
+
+  const correctAnswer =
+    q.type === 'MCQ'
+      ? `${['ক', 'খ', 'গ', 'ঘ'][q.correctOptionIndex ?? 0] ?? 'ক'}: ${
+          q.options?.[q.correctOptionIndex ?? 0] ?? ''
+        }`
+      : q.type === 'CQ'
+        ? 'See CQ Solution'
+        : `Written (${q.writtenMarks ?? 10} marks)`;
+
+  const solution =
+    q.type === 'MCQ'
+      ? q.explanation ?? ''
+      : q.type === 'CQ'
+        ? (q.subQuestions ?? []).map((s) => `${s.label}: ${s.answer}`).join(' | ')
+        : q.writtenAnswer ?? '';
+
+  return {
+    batch: q.batch ?? (q.level === 'SSC' ? 'SSC' : 'HSC'),
+    department: q.department ?? 'Common',
+    subject: q.subject,
+    year: q.year,
+    board_or_uni: q.board,
+    track: q.level,
+    type: q.type,
+    chapter: q.chapter,
+    question_or_stem: prompt,
+    option_a: optA,
+    option_b: optB,
+    option_c: optC,
+    option_d: optD,
+    correct_answer: correctAnswer,
+    explanation_or_solution: solution,
+    source: q.sourceTitle ?? q.sourceType,
+    source_url: q.sourceUrl ?? '',
+    id: q.id,
+  };
+}
+
+export function toCsv(items: QuestionItem[]): string {
+  const escape = (val: unknown): string => {
+    const str = String(val ?? '').replace(/\r?\n/g, ' ');
+    return `"${str.replace(/"/g, '""')}"`;
+  };
+
+  const headers = [
+    'batch',
+    'department',
+    'subject',
+    'year',
+    'board_or_uni',
+    'track',
+    'type',
+    'chapter',
+    'question_or_stem',
+    'option_a',
+    'option_b',
+    'option_c',
+    'option_d',
+    'correct_answer',
+    'explanation_or_solution',
+    'source',
+    'source_url',
+    'id',
+  ];
+
+  const rows = items.map((q) => {
+    const row = toSpreadsheetRow(q);
+    return headers.map((h) => escape(row[h as keyof typeof row])).join(',');
+  });
+
+  return '\uFEFF' + [headers.join(','), ...rows].join('\n');
+}
+
+export function toExcelWorkbook(items: QuestionItem[]): Buffer {
+  const wb = XLSX.utils.book_new();
+
+  const makeSheet = (list: QuestionItem[]) => {
+    const rows = list.map(toSpreadsheetRow);
+    const ws = XLSX.utils.json_to_sheet(rows);
+    ws['!cols'] = [
+      { wch: 8 }, // batch
+      { wch: 11 }, // department
+      { wch: 30 }, // subject
+      { wch: 7 }, // year
+      { wch: 24 }, // board_or_uni
+      { wch: 12 }, // track
+      { wch: 8 }, // type
+      { wch: 24 }, // chapter
+      { wch: 52 }, // question
+      { wch: 24 }, // A
+      { wch: 24 }, // B
+      { wch: 24 }, // C
+      { wch: 24 }, // D
+      { wch: 24 }, // answer
+      { wch: 44 }, // explanation
+      { wch: 20 }, // source
+      { wch: 36 }, // source_url
+      { wch: 14 }, // id
+    ];
+    return ws;
+  };
+
+  XLSX.utils.book_append_sheet(wb, makeSheet(items), 'All Questions');
+
+  const combos: Array<{ batch: BatchLevel; dept: Department; title: string }> = [
+    { batch: 'HSC', dept: 'Science', title: 'HSC - Science' },
+    { batch: 'HSC', dept: 'Arts', title: 'HSC - Arts' },
+    { batch: 'HSC', dept: 'Commerce', title: 'HSC - Commerce' },
+    { batch: 'HSC', dept: 'Common', title: 'HSC - Common' },
+    { batch: 'SSC', dept: 'Science', title: 'SSC - Science' },
+    { batch: 'SSC', dept: 'Arts', title: 'SSC - Arts' },
+    { batch: 'SSC', dept: 'Commerce', title: 'SSC - Commerce' },
+    { batch: 'SSC', dept: 'Common', title: 'SSC - Common' },
+  ];
+
+  for (const combo of combos) {
+    const subset = items.filter(
+      (q) =>
+        (q.batch ?? (q.level === 'SSC' ? 'SSC' : 'HSC')) === combo.batch &&
+        (q.department ?? 'Common') === combo.dept
+    );
+    if (subset.length > 0) {
+      XLSX.utils.book_append_sheet(wb, makeSheet(subset), combo.title);
+    }
+  }
+
+  const sourceRows = SOURCE_DIRECTORY.map((s) => ({
+    name: s.name,
+    tracks: s.categories.join(', '),
+    formats: s.formats.join(', '),
+    access_type: s.access,
+    estimated_volume: s.estimatedVolume,
+    url: s.url,
+    notes: s.notes,
+  }));
+  const sourceSheet = XLSX.utils.json_to_sheet(sourceRows);
+  sourceSheet['!cols'] = [
+    { wch: 34 },
+    { wch: 22 },
+    { wch: 14 },
+    { wch: 15 },
+    { wch: 26 },
+    { wch: 56 },
+    { wch: 52 },
+  ];
+  XLSX.utils.book_append_sheet(wb, sourceSheet, 'All Source Links');
+
+  return XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }) as Buffer;
+}
+
+function sqlStr(val: unknown): string {
+  if (val === null || val === undefined) return 'NULL';
+  return `'${String(val).replace(/'/g, "''")}'`;
+}
+
+export function toSql(items: QuestionItem[]): string {
+  const ddl = `-- BoardBank BD Question Bank Export (${items.length} questions)
+CREATE TABLE IF NOT EXISTS questions (
+  id TEXT PRIMARY KEY,
+  batch TEXT NOT NULL,
+  department TEXT NOT NULL,
+  category TEXT NOT NULL,
+  type TEXT NOT NULL,
+  subject TEXT NOT NULL,
+  chapter TEXT,
+  board_or_institution TEXT,
+  exam_year INTEGER,
+  question_or_stem TEXT NOT NULL,
+  options_json TEXT,
+  correct_option_index INTEGER,
+  answer_or_explanation TEXT,
+  sub_questions_json TEXT,
+  source_url TEXT,
+  created_at TEXT
+);
+`;
+
+  const inserts = items.map((q) => {
+    const prompt =
+      q.type === 'MCQ' ? q.questionText ?? '' : q.type === 'CQ' ? q.stem ?? '' : q.writtenPrompt ?? '';
+    const answerText =
+      q.type === 'MCQ'
+        ? q.explanation ?? ''
+        : q.type === 'Written'
+          ? q.writtenAnswer ?? ''
+          : '';
+    const optionsJson = q.options ? JSON.stringify(q.options) : null;
+    const subJson = q.subQuestions ? JSON.stringify(q.subQuestions) : null;
+    const batch = q.batch ?? (q.level === 'SSC' ? 'SSC' : 'HSC');
+    const dept = q.department ?? 'Common';
+
+    return `INSERT INTO questions (id, batch, department, category, type, subject, chapter, board_or_institution, exam_year, question_or_stem, options_json, correct_option_index, answer_or_explanation, sub_questions_json, source_url, created_at) VALUES (${sqlStr(q.id)}, ${sqlStr(batch)}, ${sqlStr(dept)}, ${sqlStr(q.level)}, ${sqlStr(q.type)}, ${sqlStr(q.subject)}, ${sqlStr(q.chapter)}, ${sqlStr(q.board)}, ${q.year}, ${sqlStr(prompt)}, ${sqlStr(optionsJson)}, ${q.correctOptionIndex ?? 'NULL'}, ${sqlStr(answerText)}, ${sqlStr(subJson)}, ${sqlStr(q.sourceUrl ?? null)}, ${sqlStr(q.createdAt)});`;
+  });
+
+  return ddl + '\n' + inserts.join('\n');
+}
+
+export function toTypeScript(items: QuestionItem[]): string {
+  return `// BoardBank BD Question Bank (${items.length} questions)\nexport const QUESTION_BANK = ${JSON.stringify(items, null, 2)} as const;\n`;
+}
