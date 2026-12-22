@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   ArrowUpDown,
   Check,
@@ -27,6 +27,7 @@ import {
   SUBJECTS_BY_CATEGORY,
 } from '../types/question';
 import { QuestionCard } from './QuestionCard';
+import { exportQuestionsDownload } from '../utils/exportClient';
 
 interface QuestionBankViewProps {
   questions: QuestionItem[];
@@ -52,7 +53,7 @@ export function QuestionBankView({
 }: QuestionBankViewProps) {
   const [viewMode, setViewMode] = useState<ViewMode>('spreadsheet');
   const [batch, setBatch] = useState<BatchLevel | 'ALL'>('ALL');
-  const [department, setDepartment] = useState<Department | 'ALL'>('ALL');
+  const [department, setDepartment] = useState<Department | 'ALL'>('Science');
   const [category, setCategory] = useState<ExamCategory | 'ALL'>('ALL');
   const [questionType, setQuestionType] = useState<QuestionType | 'ALL'>('ALL');
   const [subject, setSubject] = useState<string>('ALL');
@@ -63,61 +64,86 @@ export function QuestionBankView({
   const [sortAsc, setSortAsc] = useState(true);
   const [page, setPage] = useState(1);
   const [copiedTsv, setCopiedTsv] = useState(false);
+  const [serverRows, setServerRows] = useState<QuestionItem[] | null>(null);
+  const [serverTotal, setServerTotal] = useState<number | null>(null);
+  const [fetchingSlice, setFetchingSlice] = useState(false);
 
   const pageSize = 50;
 
+  const activeQueryString = useMemo(() => {
+    const qs = new URLSearchParams();
+    if (batch !== 'ALL') qs.set('batch', batch);
+    if (department !== 'ALL') qs.set('department', department);
+    if (category !== 'ALL') qs.set('level', category);
+    if (questionType !== 'ALL') qs.set('type', questionType);
+    if (subject !== 'ALL') qs.set('subject', subject);
+    if (board !== 'ALL') qs.set('board', board);
+    if (year !== 'ALL') qs.set('year', year);
+    if (search.trim()) qs.set('search', search.trim());
+    return qs.toString();
+  }, [batch, department, category, questionType, subject, board, year, search]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const timer = setTimeout(async () => {
+      setFetchingSlice(true);
+      try {
+        const qs = new URLSearchParams(activeQueryString);
+        qs.set('limit', '2000');
+        const res = await fetch(`/api/questions?${qs.toString()}`);
+        if (res.ok && !cancelled) {
+          const data = await res.json();
+          setServerRows(Array.isArray(data.questions) ? data.questions : []);
+          setServerTotal(
+            typeof data.filteredTotal === 'number' ? data.filteredTotal : null
+          );
+        }
+      } catch {
+        // fallback to prop questions
+      } finally {
+        if (!cancelled) setFetchingSlice(false);
+      }
+    }, search.trim() ? 220 : 20);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [activeQueryString, questions.length, search]);
+
   const availableSubjects = useMemo(() => {
     const set = new Set<string>();
-    const scoped = questions.filter((q) => {
-      if (batch !== 'ALL' && (q.batch ?? (q.level === 'SSC' ? 'SSC' : 'HSC')) !== batch) {
-        return false;
-      }
-      if (department !== 'ALL' && (q.department ?? 'Common') !== department) return false;
-      if (category !== 'ALL' && q.level !== category) return false;
-      return true;
-    });
-    scoped.forEach((q) => set.add(q.subject));
-    if (batch === 'ALL' && department === 'ALL') {
-      if (category === 'ALL') {
-        Object.values(SUBJECTS_BY_CATEGORY)
-          .flat()
-          .forEach((s) => set.add(s));
-      } else {
-        SUBJECTS_BY_CATEGORY[category].forEach((s) => set.add(s));
-      }
+    (stats?.bySubject ?? []).forEach((s) => set.add(s.subject));
+    if (category === 'ALL') {
+      Object.values(SUBJECTS_BY_CATEGORY)
+        .flat()
+        .forEach((s) => set.add(s));
+    } else {
+      SUBJECTS_BY_CATEGORY[category].forEach((s) => set.add(s));
     }
     return Array.from(set).sort((a, b) => a.localeCompare(b));
-  }, [batch, department, category, questions]);
+  }, [category, stats]);
 
   const availableBoards = useMemo(() => {
     const set = new Set<string>();
-    questions
-      .filter((q) => {
-        if (batch !== 'ALL' && (q.batch ?? (q.level === 'SSC' ? 'SSC' : 'HSC')) !== batch) {
-          return false;
-        }
-        if (department !== 'ALL' && (q.department ?? 'Common') !== department) return false;
-        if (category !== 'ALL' && q.level !== category) return false;
-        return true;
-      })
-      .forEach((q) => set.add(q.board));
+    (stats?.byBoard ?? []).forEach((b) => set.add(b.board));
     if (category !== 'ALL') {
       BOARDS_AND_INSTITUTIONS[category].forEach((b) => set.add(b));
     }
     return Array.from(set).sort((a, b) => a.localeCompare(b));
-  }, [batch, department, category, questions]);
+  }, [category, stats]);
 
   const availableYears = useMemo(() => {
     const set = new Set<number>(EXAM_YEARS);
+    for (let y = 2026; y >= 2000; y--) set.add(y);
     questions.forEach((q) => {
-      if (Number.isInteger(q.year) && q.year >= 1995) set.add(q.year);
+      if (Number.isInteger(q.year) && q.year >= 1990) set.add(q.year);
     });
     return Array.from(set).sort((a, b) => b - a);
   }, [questions]);
 
   const filteredQuestions = useMemo(() => {
-    const query = search.trim().toLowerCase();
-    const list = questions.filter((q) => {
+    const list = serverRows ?? questions.filter((q) => {
       const qBatch: BatchLevel = q.batch ?? (q.level === 'SSC' ? 'SSC' : 'HSC');
       const qDept: Department = q.department ?? 'Common';
       if (batch !== 'ALL' && qBatch !== batch) return false;
@@ -127,25 +153,6 @@ export function QuestionBankView({
       if (subject !== 'ALL' && q.subject !== subject) return false;
       if (board !== 'ALL' && q.board !== board) return false;
       if (year !== 'ALL' && q.year !== Number(year)) return false;
-      if (query) {
-        const hay = [
-          qBatch,
-          qDept,
-          q.level,
-          q.subject,
-          q.chapter,
-          q.board,
-          String(q.year),
-          q.questionText ?? '',
-          q.stem ?? '',
-          q.writtenPrompt ?? '',
-          ...(q.options ?? []),
-          ...(q.subQuestions?.map((s) => s.prompt) ?? []),
-        ]
-          .join(' ')
-          .toLowerCase();
-        if (!hay.includes(query)) return false;
-      }
       return true;
     });
 
@@ -166,7 +173,7 @@ export function QuestionBankView({
       else cmp = new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime();
       return sortAsc ? cmp : -cmp;
     });
-  }, [questions, batch, department, category, questionType, subject, board, year, search, sortKey, sortAsc]);
+  }, [serverRows, questions, batch, department, category, questionType, subject, board, year, sortKey, sortAsc]);
 
   const totalPages = Math.max(1, Math.ceil(filteredQuestions.length / pageSize));
   const safePage = Math.min(page, totalPages);
@@ -205,9 +212,19 @@ export function QuestionBankView({
     setPage(1);
   };
 
-  const exportQueryParams = `batch=${encodeURIComponent(batch)}&department=${encodeURIComponent(
-    department
-  )}&level=${encodeURIComponent(category)}&subject=${encodeURIComponent(subject)}`;
+  const handleFilteredExport = (fmt: 'xlsx' | 'csv' | 'json') => {
+    const parts = [
+      'boardbank',
+      batch !== 'ALL' ? batch.toLowerCase() : null,
+      department !== 'ALL' ? department.toLowerCase() : null,
+      category !== 'ALL' ? category.toLowerCase() : null,
+    ].filter(Boolean);
+    void exportQuestionsDownload(fmt, {
+      useServer: true,
+      queryParams: activeQueryString,
+      filenameBase: parts.join('-'),
+    });
+  };
 
   const copySpreadsheetTsv = async () => {
     const clean = (v: unknown) => String(v ?? '').replace(/[\t\r\n]+/g, ' ').trim();
@@ -253,7 +270,7 @@ export function QuestionBankView({
         qBatch,
         qDept,
         q.subject,
-        q.year,
+        q.year > 0 ? q.year : 'Corpus',
         q.board,
         q.level,
         q.type,
@@ -394,27 +411,30 @@ export function QuestionBankView({
               <span>{copiedTsv ? 'Copied Sheet' : 'Copy for Sheets'}</span>
             </button>
 
-            <a
-              href={`/api/export?format=xlsx&${exportQueryParams}`}
+            <button
+              type="button"
+              onClick={() => handleFilteredExport('xlsx')}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-lg transition-colors whitespace-nowrap"
             >
               <Download className="w-3.5 h-3.5" />
               <span>Excel (.xlsx)</span>
-            </a>
-            <a
-              href={`/api/export?format=csv&${exportQueryParams}`}
+            </button>
+            <button
+              type="button"
+              onClick={() => handleFilteredExport('csv')}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap"
             >
               <Download className="w-3.5 h-3.5" />
               <span>CSV</span>
-            </a>
-            <a
-              href={`/api/export?format=json&${exportQueryParams}`}
+            </button>
+            <button
+              type="button"
+              onClick={() => handleFilteredExport('json')}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap"
             >
               <Download className="w-3.5 h-3.5" />
               <span>JSON</span>
-            </a>
+            </button>
           </div>
         </div>
 
@@ -508,6 +528,7 @@ export function QuestionBankView({
               className="w-1/2 px-2.5 py-2 text-sm bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-600/20 focus:border-emerald-600"
             >
               <option value="ALL">All Years</option>
+              <option value="0">Undated Corpus</option>
               {availableYears.map((y) => (
                 <option key={y} value={String(y)}>
                   {y}
@@ -536,8 +557,9 @@ export function QuestionBankView({
       <div className="flex flex-wrap items-center justify-between gap-3 text-xs text-slate-500 px-1">
         <div className="flex items-center gap-3">
           <span className="font-mono tabular-nums">
-            Showing {pagedQuestions.length} of {filteredQuestions.length} filtered ({questions.length}{' '}
-            total)
+            Showing {pagedQuestions.length} of {serverTotal ?? filteredQuestions.length} matching (
+            {stats?.total ?? questions.length} total in DB)
+            {fetchingSlice ? ' · refreshing...' : ''}
           </span>
           {(batch !== 'ALL' ||
             department !== 'ALL' ||
@@ -746,7 +768,7 @@ export function QuestionBankView({
                         {q.subject}
                       </td>
                       <td className="py-2 px-2.5 border-r border-slate-100 font-mono tabular-nums text-slate-700 whitespace-nowrap">
-                        {q.year}
+                        {q.year > 0 ? q.year : 'Corpus'}
                       </td>
                       <td className="py-2 px-3 border-r border-slate-100 whitespace-nowrap text-slate-700">
                         {q.board}

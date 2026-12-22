@@ -1,10 +1,16 @@
 import { useCallback, useEffect, useState } from 'react';
 import { FileSpreadsheet } from 'lucide-react';
-import type { ExamCategory, QuestionItem, QuestionStats } from './types/question';
+import type {
+  CoverageMatrix,
+  ExamCategory,
+  QuestionItem,
+  QuestionStats,
+} from './types/question';
 import { QuestionBankView } from './components/QuestionBankView';
 import { ScraperView } from './components/ScraperView';
 import { DatasetView } from './components/DatasetView';
 import { SourceDirectoryView, type ScraperLaunchIntent } from './components/SourceDirectoryView';
+import { exportQuestionsDownload } from './utils/exportClient';
 
 type AppView = 'collector' | 'sources' | 'records' | 'export';
 
@@ -14,12 +20,17 @@ export default function App() {
   const [launchIntent, setLaunchIntent] = useState<ScraperLaunchIntent | null>(null);
   const [questions, setQuestions] = useState<QuestionItem[]>([]);
   const [stats, setStats] = useState<QuestionStats | null>(null);
+  const [coverageMatrix, setCoverageMatrix] = useState<CoverageMatrix | null>(null);
   const [loading, setLoading] = useState(true);
 
   const loadData = useCallback(async () => {
     setLoading(true);
     try {
-      const [qRes, sRes] = await Promise.all([fetch('/api/questions'), fetch('/api/stats')]);
+      const [qRes, sRes, cRes] = await Promise.all([
+        fetch('/api/questions?limit=2500'),
+        fetch('/api/stats'),
+        fetch('/api/coverage-matrix'),
+      ]);
       if (qRes.ok) {
         const qData = await qRes.json();
         setQuestions(Array.isArray(qData.questions) ? qData.questions : []);
@@ -27,6 +38,10 @@ export default function App() {
       if (sRes.ok) {
         const sData = await sRes.json();
         setStats(sData);
+      }
+      if (cRes.ok) {
+        const cData = await cRes.json();
+        setCoverageMatrix(cData);
       }
     } finally {
       setLoading(false);
@@ -123,19 +138,20 @@ export default function App() {
                   : 'border-transparent text-slate-500 hover:text-slate-900'
               }`}
             >
-              Export & API
+              Coverage & Export
             </button>
           </nav>
 
           {/* Zone 3: Single Primary Action */}
           <div className="shrink-0 hidden sm:block">
-            <a
-              href="/api/export?format=xlsx"
-              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-emerald-700 rounded-lg hover:bg-emerald-800 transition-colors whitespace-nowrap shrink-0"
+            <button
+              type="button"
+              onClick={() => void exportQuestionsDownload('xlsx', { useServer: true })}
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-emerald-700 rounded-lg hover:bg-emerald-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               <FileSpreadsheet className="w-3.5 h-3.5" />
               <span>Download .xlsx</span>
-            </a>
+            </button>
           </div>
         </div>
       </header>
@@ -147,6 +163,7 @@ export default function App() {
             initialCategory={scraperPreset}
             launchIntent={launchIntent}
             stats={stats}
+            questions={questions}
             onQuestionsSaved={loadData}
             onViewRecords={() => setView('records')}
             onOpenSources={() => setView('sources')}
@@ -169,7 +186,12 @@ export default function App() {
         )}
 
         {view === 'export' && (
-          <DatasetView stats={stats} questions={questions} onGoToScraper={goToCollector} />
+          <DatasetView
+            stats={stats}
+            coverageMatrix={coverageMatrix}
+            questions={questions}
+            onGoToScraper={goToCollector}
+          />
         )}
       </main>
     </div>

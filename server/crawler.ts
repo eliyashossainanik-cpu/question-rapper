@@ -1,5 +1,6 @@
 import { GoogleGenAI } from '@google/genai';
 import * as cheerio from 'cheerio';
+import { parquetReadObjects } from 'hyparquet';
 import { OPEN_DATASET_SPECS } from '../src/data/sourceRegistry.ts';
 import type {
   BatchLevel,
@@ -9,8 +10,13 @@ import type {
   QuestionType,
 } from '../src/types/question.ts';
 import { scrapeUrlQuestions, validatePublicUrl, type ScrapeHints } from './scraper.ts';
-import { getQuestionStats, saveQuestions } from './store.ts';
-import { inferDepartment } from './taxonomy.ts';
+import {
+  getQuestionStats,
+  markCrawledUrls,
+  readCrawledUrls,
+  saveQuestions,
+} from './store.ts';
+import { inferDepartment, normalizeExamYear, normalizeQuestionTaxonomy } from './taxonomy.ts';
 
 export interface CrawlEvent {
   type: 'status' | 'links_discovered' | 'page_done' | 'page_error' | 'complete' | 'error';
@@ -209,21 +215,31 @@ export async function crawlSiteMultiPage(
       pushUnique(start.toString());
     }
     for (const u of matching) pushUnique(u);
-  } else if (maxPages > 1 && host.includes('obhyash.com')) {
+  } else if (maxPages > 1 && host.includes('admissiontestbd.com')) {
     const locs = await fetchSitemapLocs(start.origin);
-    const isSsc = start.pathname.includes('/ssc');
-    const isHsc = start.pathname.includes('/hsc');
-    const matching = locs.filter((u) => {
-      const segs = new URL(u).pathname.split('/').filter(Boolean);
-      if (segs[0] !== 'question-bank' || segs.length < 4) return false;
-      if (isSsc) return segs[1] === 'ssc';
-      if (isHsc) return segs[1] === 'hsc';
-      return true;
-    });
-    if (start.pathname.split('/').filter(Boolean).length >= 4) {
+    const matching = locs.filter(
+      (u) =>
+        u.includes('/bn/medical-admission/past-questions/') ||
+        u.includes('/bn/medical-admission/study/')
+    );
+    // Prioritize past-questions (2026..2016) first because each has ~95-100 full MCQs
+    const sorted = [
+      ...matching.filter((u) => u.includes('/past-questions/')).sort().reverse(),
+      ...matching.filter((u) => u.includes('/study/')),
+    ];
+    for (const u of sorted) pushUnique(u);
+  } else if (maxPages > 1 && host.includes('proborton.org')) {
+    try {
+      const { text } = await fetchTextSafe('https://proborton.org/sitemap-question-bank.xml', 10000);
+      const locs = [...text.matchAll(/<loc>(.*?)<\/loc>/g)].map((m) => m[1].trim());
+      const startSegs = start.pathname.split('/').filter(Boolean);
+      const trackPrefix = startSegs[1] ? `/question-bank/${startSegs[1]}` : '/question-bank/';
+      const matching = locs.filter((u) => u.includes(trackPrefix) && !u.includes('iit-jee'));
       pushUnique(start.toString());
+      for (const u of matching) pushUnique(u);
+    } catch {
+      // fall through to link discovery
     }
-    for (const u of matching) pushUnique(u);
   } else if (maxPages > 1 && host.includes('lessonkits.com')) {
     const locs = await fetchSitemapLocs(start.origin);
     const isSsc = start.pathname.includes('/ssc');
@@ -235,6 +251,20 @@ export async function crawlSiteMultiPage(
       return /\/(hsc|ssc)-/i.test(u);
     });
     for (const u of matching) pushUnique(u);
+  } else if (maxPages > 1 && host.includes('chorcha.net')) {
+    if (start.pathname.startsWith('/question/')) {
+      pushUnique(start.toString());
+      try {
+        const first = await scrapeUrlQuestions(start.toString(), params.hints);
+        for (const rel of first.discoveredLinks ?? []) pushUnique(rel);
+      } catch {
+        // fallback to sitemap below
+      }
+    }
+    if (queue.length < maxPages) {
+      const locs = await fetchChorchaQuestionUrls(maxPages * 4, params.hints?.subject);
+      for (const u of locs) pushUnique(u);
+    }
   }
 
   // Fallback HTML link + sitemap discovery for general / Proborton URLs
@@ -585,13 +615,14 @@ function mapExternalRecord(
   const subject = String(raw.subject ?? raw.sub ?? defaultSubject).trim() || defaultSubject;
   const board = String(raw.board ?? raw.exam_name ?? raw.institution ?? raw.unit ?? 'All Boards').trim();
   const chapter = String(raw.chapter ?? raw.context ?? raw.topic ?? 'Imported Dataset').trim();
-  const yearMatch = `${raw.year ?? ''} ${raw.exam_name ?? ''}`.match(/\b(19\d\d|20\d\d)\b/);
-  const year = Number(raw.year) || (yearMatch ? Number(yearMatch[1]) : 2024);
+  const year = normalizeExamYear(raw.year, `${raw.exam_name ?? ''} ${board} ${chapter}`);
 
   if (questionText && options.length >= 2) {
     while (options.length < 4) options.push('উপরের কোনোটিই নয়');
     const ansRaw =
       raw.correctOptionIndex ??
+      raw.correct_answer ??
+      raw.correct_option ??
       raw.cop ??
       raw.answer ??
       raw['Correct Answer'] ??
@@ -602,18 +633,37 @@ function mapExternalRecord(
       correctOptionIndex = ansRaw;
     } else {
       const s = String(ansRaw).trim().toLowerCase();
-      if (s === '1' || s === 'a' || s === 'ক' || s === 'opa') correctOptionIndex = 0;
-      else if (s === '2' || s === 'b' || s === 'খ' || s === 'opb') correctOptionIndex = 1;
-      else if (s === '3' || s === 'c' || s === 'গ' || s === 'opc') correctOptionIndex = 2;
-      else if (s === '4' || s === 'd' || s === 'ঘ' || s === 'opd') correctOptionIndex = 3;
+      if (s === '1' || s === 'a' || s === 'ক' || s === 'opa' || s === 'option_a')
+        correctOptionIndex = 0;
+      else if (s === '2' || s === 'b' || s === 'খ' || s === 'opb' || s === 'option_b')
+        correctOptionIndex = 1;
+      else if (s === '3' || s === 'c' || s === 'গ' || s === 'opc' || s === 'option_c')
+        correctOptionIndex = 2;
+      else if (s === '4' || s === 'd' || s === 'ঘ' || s === 'opd' || s === 'option_d')
+        correctOptionIndex = 3;
       else {
         const matchIdx = options.findIndex((o) => o.toLowerCase() === s);
         if (matchIdx >= 0) correctOptionIndex = matchIdx;
       }
     }
 
+    const rowSourceUrl =
+      sourceUrl || (typeof raw.sourceUrl === 'string' && raw.sourceUrl.trim() ? raw.sourceUrl.trim() : undefined);
+    const rowSourceTitle =
+      (typeof raw.sourceTitle === 'string' && raw.sourceTitle.trim()) ||
+      (rowSourceUrl ? new URL(rowSourceUrl).hostname : 'External Dataset Import');
+
+    const explicitDept =
+      raw.department === 'Science' ||
+      raw.department === 'Arts' ||
+      raw.department === 'Commerce' ||
+      raw.department === 'Common'
+        ? raw.department
+        : undefined;
+
     return {
       level,
+      department: explicitDept,
       type: 'MCQ',
       subject,
       chapter,
@@ -624,9 +674,11 @@ function mapExternalRecord(
       correctOptionIndex,
       explanation: String(raw.explanation ?? raw.exp ?? raw.solution ?? '').trim() || undefined,
       sourceType: 'url_scrape',
-      sourceUrl,
-      sourceTitle: sourceUrl ? new URL(sourceUrl).hostname : 'External Dataset Import',
-      verified: false,
+      sourceUrl: rowSourceUrl,
+      sourceTitle: rowSourceTitle,
+      verified:
+        raw.verified === true ||
+        Boolean(rowSourceUrl && /benqa|banglamedqa|educatumschool|chorcha\.net/i.test(rowSourceUrl)),
     };
   }
 
@@ -677,6 +729,7 @@ function mapExternalRecord(
 export async function importDatasetFeed(params: {
   feedUrl?: string;
   rawContent?: string;
+  records?: Record<string, unknown>[];
   defaultCategory: ExamCategory;
   defaultSubject: string;
 }): Promise<{
@@ -686,6 +739,29 @@ export async function importDatasetFeed(params: {
 }> {
   let content = params.rawContent?.trim() ?? '';
   let sourceUrl: string | undefined;
+
+  if (Array.isArray(params.records) && params.records.length > 0) {
+    const drafts: DraftQuestion[] = [];
+    for (const r of params.records) {
+      if (!r || typeof r !== 'object') continue;
+      const mapped = mapExternalRecord(
+        r,
+        params.defaultCategory,
+        params.defaultSubject,
+        sourceUrl
+      );
+      if (mapped) drafts.push(mapped);
+    }
+    if (drafts.length === 0) {
+      throw new Error('No compatible question rows found in uploaded chunk.');
+    }
+    const saved = saveQuestions(drafts);
+    return {
+      parsedCount: drafts.length,
+      savedCount: saved.added.length,
+      skippedCount: saved.skippedDuplicates,
+    };
+  }
 
   if (params.feedUrl?.trim()) {
     const valid = validatePublicUrl(params.feedUrl.trim());
@@ -790,6 +866,72 @@ export async function importDatasetFeed(params: {
   };
 }
 
+async function importParquetSplit(params: {
+  url: string;
+  split: string;
+  defaultCategory: ExamCategory;
+  defaultSubject: string;
+  scienceOnly?: boolean;
+}): Promise<{ parsedCount: number; savedCount: number; skippedCount: number }> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 45000);
+  let arrayBuffer: ArrayBuffer;
+  try {
+    const res = await fetch(params.url, {
+      signal: controller.signal,
+      redirect: 'follow',
+      headers: { 'User-Agent': 'BoardBankBD/2.0' },
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status} fetching Parquet ${params.split}`);
+    arrayBuffer = await res.arrayBuffer();
+  } finally {
+    clearTimeout(timeout);
+  }
+
+  const rows = (await parquetReadObjects({ file: arrayBuffer })) as Array<Record<string, unknown>>;
+  const drafts: DraftQuestion[] = [];
+
+  for (const r of rows) {
+    const enriched: Record<string, unknown> = {
+      ...r,
+      year: 0,
+      board: 'Bangla-MMLU Corpus',
+      chapter: `Bangla-MMLU · ${params.split}`,
+    };
+    const mapped = mapExternalRecord(
+      enriched,
+      params.defaultCategory,
+      '',
+      params.url
+    );
+    if (!mapped) continue;
+    mapped.year = 0;
+    mapped.board = 'Bangla-MMLU Corpus';
+    mapped.sourceTitle = 'Bangla-MMLU Parquet';
+    const norm = normalizeQuestionTaxonomy(mapped);
+
+    if (params.scienceOnly) {
+      const keepScience =
+        norm.department === 'Science' ||
+        norm.subject.includes('ICT') ||
+        norm.subject.includes('General Math');
+      if (!keepScience) continue;
+    }
+    drafts.push(norm);
+  }
+
+  if (drafts.length === 0) {
+    return { parsedCount: 0, savedCount: 0, skippedCount: 0 };
+  }
+
+  const saved = saveQuestions(drafts);
+  return {
+    parsedCount: drafts.length,
+    savedCount: saved.added.length,
+    skippedCount: saved.skippedDuplicates,
+  };
+}
+
 export async function importOpenDatasetBulk(
   params: {
     presetId: string;
@@ -800,6 +942,67 @@ export async function importOpenDatasetBulk(
   const spec = OPEN_DATASET_SPECS.find((s) => s.id === params.presetId);
   if (!spec) {
     throw new Error(`Unknown dataset preset: ${params.presetId}`);
+  }
+
+  if (spec.type === 'hf_parquet' && spec.parquetUrls) {
+    const splits = spec.parquetUrls;
+    onEvent({
+      type: 'links_discovered',
+      message: `Streaming ${splits.length} Hugging Face Parquet splits directly (${spec.scienceOnly ? 'Science + ICT Filter' : 'All Subjects'})...`,
+      urls: splits.map((s) => s.url),
+      totalPages: splits.length,
+    });
+
+    let completed = 0;
+    let totalParsed = 0;
+    let totalSaved = 0;
+    let totalSkipped = 0;
+
+    for (const s of splits) {
+      try {
+        const res = await importParquetSplit({
+          url: s.url,
+          split: s.split,
+          defaultCategory: spec.category,
+          defaultSubject: spec.subject,
+          scienceOnly: spec.scienceOnly,
+        });
+        totalParsed += res.parsedCount;
+        totalSaved += res.savedCount;
+        totalSkipped += res.skippedCount;
+        completed += 1;
+
+        onEvent({
+          type: 'page_done',
+          message: `Parquet [${s.split}]: ${res.parsedCount} matched (+${res.savedCount} new saved, ${res.skippedCount} dupes skipped)`,
+          url: s.url,
+          pageIndex: completed,
+          totalPages: splits.length,
+          extractedCount: res.parsedCount,
+          savedCount: res.savedCount,
+          skippedCount: res.skippedCount,
+        });
+      } catch (err) {
+        completed += 1;
+        onEvent({
+          type: 'page_error',
+          message: `Parquet [${s.split}]: ${err instanceof Error ? err.message : 'Parquet error'}`,
+          url: s.url,
+          pageIndex: completed,
+          totalPages: splits.length,
+        });
+      }
+    }
+
+    onEvent({
+      type: 'complete',
+      message: `Parquet import finished: +${totalSaved} new questions saved (${totalParsed} matched, ${totalSkipped} duplicates skipped).`,
+      extractedCount: totalParsed,
+      savedCount: totalSaved,
+      skippedCount: totalSkipped,
+      totalBankCount: getQuestionStats().total,
+    });
+    return;
   }
 
   const jobs: Array<{ label: string; url: string; category: ExamCategory; subject: string }> = [];
@@ -916,25 +1119,16 @@ export async function collectAllVerifiedSources(
 
   onEvent({
     type: 'status',
-    message: 'Discovering live chapter sitemaps from OurSchool, Obhyash, Satt Academy & Proborton...',
+    message: 'Discovering live chapter sitemaps from OurSchool, Satt Academy & Proborton...',
   });
 
   // Fetch sitemaps concurrently so we never hardcode brittle dead chapter URLs
-  const [ourSchoolLocs, obhyashLocs] = await Promise.all([
-    fetchSitemapLocs('https://ourschool.bd'),
-    fetchSitemapLocs('https://obhyash.com'),
-  ]);
+  const ourSchoolLocs = await fetchSitemapLocs('https://ourschool.bd');
 
   const ourSchoolByPrefix = (prefix: string) =>
     ourSchoolLocs.filter((u) => {
       const dec = decodeURIComponent(u);
       return dec.includes(`/explore/${prefix}/`) && dec.split('/').filter(Boolean).length >= 4;
-    });
-
-  const obhyashByLevel = (lvl: 'ssc' | 'hsc') =>
-    obhyashLocs.filter((u) => {
-      const segs = new URL(u).pathname.split('/').filter(Boolean);
-      return segs[0] === 'question-bank' && segs[1] === lvl && segs.length >= 4;
     });
 
   const jobs: ScrapeJob[] = [];
@@ -1075,9 +1269,6 @@ export async function collectAllVerifiedSources(
     for (const u of ourSchoolByPrefix('HSC Exams').slice(0, pagesPerTrack)) {
       jobs.push({ category: 'HSC', board: 'All Boards', url: u, label: 'OurSchool HSC Chapter' });
     }
-    for (const u of obhyashByLevel('hsc').slice(0, pagesPerTrack)) {
-      jobs.push({ category: 'HSC', board: 'All Boards', url: u, label: 'Obhyash HSC Chapter' });
-    }
     jobs.push({
       category: 'HSC',
       board: 'All Boards',
@@ -1089,9 +1280,6 @@ export async function collectAllVerifiedSources(
   if (selectedCats.has('SSC')) {
     for (const u of ourSchoolByPrefix('SSC Exams').slice(0, pagesPerTrack)) {
       jobs.push({ category: 'SSC', board: 'All Boards', url: u, label: 'OurSchool SSC Chapter' });
-    }
-    for (const u of obhyashByLevel('ssc').slice(0, pagesPerTrack)) {
-      jobs.push({ category: 'SSC', board: 'All Boards', url: u, label: 'Obhyash SSC Chapter' });
     }
     jobs.push({
       category: 'SSC',
@@ -1226,67 +1414,6 @@ export async function collectAllVerifiedSources(
 
 export type MegaHarvestPreset = 'standard_5k' | 'deep_10k' | 'max_15k';
 
-const OBHYASH_SLUG_META: Record<string, { subject: string; department: Department }> = {
-  physics: { subject: 'Physics (পদার্থবিজ্ঞান)', department: 'Science' },
-  'physics-1st': { subject: 'Physics 1st Paper (পদার্থবিজ্ঞান ১ম)', department: 'Science' },
-  'physics-2nd': { subject: 'Physics 2nd Paper (পদার্থবিজ্ঞান ২য়)', department: 'Science' },
-  chemistry: { subject: 'Chemistry (রসায়ন)', department: 'Science' },
-  'chemistry-1st': { subject: 'Chemistry 1st Paper (রসায়ন ১ম)', department: 'Science' },
-  'chemistry-2nd': { subject: 'Chemistry 2nd Paper (রসায়ন ২য়)', department: 'Science' },
-  biology: { subject: 'Biology (জীববিজ্ঞান)', department: 'Science' },
-  'biology-1st': { subject: 'Biology 1st Paper (উদ্ভিদবিজ্ঞান)', department: 'Science' },
-  'biology-2nd': { subject: 'Biology 2nd Paper (প্রাণিবিজ্ঞান)', department: 'Science' },
-  'higher-math': { subject: 'Higher Math (উচ্চতর গণিত)', department: 'Science' },
-  'higher-math-1st': { subject: 'Higher Math 1st Paper (উচ্চতর গণিত ১ম)', department: 'Science' },
-  'higher-math-2nd': { subject: 'Higher Math 2nd Paper (উচ্চতর গণিত ২য়)', department: 'Science' },
-  'general-math': { subject: 'General Math (সাধারণ গণিত)', department: 'Common' },
-  'general-science': { subject: 'General Science (সাধারণ বিজ্ঞান)', department: 'Common' },
-  ict: { subject: 'ICT (তথ্য ও যোগাযোগ প্রযুক্তি)', department: 'Common' },
-  'bangla-1st': { subject: 'Bangla 1st Paper (বাংলা ১ম পত্র)', department: 'Common' },
-  'bangla-2nd': { subject: 'Bangla 2nd Paper (বাংলা ২য় পত্র)', department: 'Common' },
-  'english-1st': { subject: 'English 1st Paper', department: 'Common' },
-  'english-2nd': { subject: 'English 2nd Paper', department: 'Common' },
-  religion: { subject: 'Religion & Moral Studies (ধর্ম ও নৈতিক শিক্ষা)', department: 'Common' },
-  accounting: { subject: 'Accounting (হিসাববিজ্ঞান)', department: 'Commerce' },
-  'finance-banking': { subject: 'Finance & Banking (ফিন্যান্স ও ব্যাংকিং)', department: 'Commerce' },
-  'business-entrepreneurship': {
-    subject: 'Business Organization & Management (ব্যবসায় সংগঠন)',
-    department: 'Commerce',
-  },
-  economics: { subject: 'Economics (অর্থনীতি)', department: 'Arts' },
-  civics: { subject: 'Civics & Good Governance (পৌরনীতি ও সুশাসন)', department: 'Arts' },
-  history: { subject: 'History (ইতিহাস)', department: 'Arts' },
-  geography: { subject: 'Geography (ভূগোল)', department: 'Arts' },
-  bgs: { subject: 'Bangladesh & Global Studies (বাওবি)', department: 'Arts' },
-};
-
-function classifyObhyashChapter(urlStr: string): {
-  batch: BatchLevel;
-  department: Department;
-  level: ExamCategory;
-  subject: string;
-} | null {
-  try {
-    const segs = new URL(urlStr).pathname.split('/').filter(Boolean);
-    if (segs[0] !== 'question-bank' || segs.length < 4) return null;
-    const batch: BatchLevel = segs[1] === 'ssc' ? 'SSC' : 'HSC';
-    const level: ExamCategory = batch === 'SSC' ? 'SSC' : 'HSC';
-    const slug = segs[2].toLowerCase();
-    const mapped = OBHYASH_SLUG_META[slug];
-    if (mapped) {
-      return { batch, level, department: mapped.department, subject: mapped.subject };
-    }
-    const prettySubject = slug.replace(/-/g, ' ');
-    return {
-      batch,
-      level,
-      department: inferDepartment(prettySubject, level),
-      subject: prettySubject,
-    };
-  } catch {
-    return null;
-  }
-}
 
 function classifyLessonKitsSlug(urlStr: string): {
   batch: BatchLevel;
@@ -1305,11 +1432,93 @@ function classifyLessonKitsSlug(urlStr: string): {
   return { batch, department, level };
 }
 
+function classifyProbortonUrl(urlStr: string): {
+  category: ExamCategory;
+  board: string;
+  batch: BatchLevel;
+  department: Department;
+  label: string;
+} | null {
+  try {
+    const segs = new URL(urlStr).pathname.split('/').filter(Boolean);
+    if (segs[0] !== 'question-bank' || segs.length < 2) return null;
+    const slug = segs[1].toLowerCase();
+    // Skip Indian IIT-JEE pages
+    if (slug.includes('iit-jee')) return null;
+
+    let category: ExamCategory = 'HSC';
+    let board = 'All Boards';
+
+    if (slug === 'buet') {
+      category = 'Engineering';
+      board = 'BUET';
+    } else if (slug === 'ckruet') {
+      category = 'Engineering';
+      board = 'CKRUET (CUET-KUET-RUET)';
+    } else if (slug === 'cuet') {
+      category = 'Engineering';
+      board = 'CUET';
+    } else if (slug === 'kuet') {
+      category = 'Engineering';
+      board = 'KUET';
+    } else if (slug === 'ruet') {
+      category = 'Engineering';
+      board = 'RUET';
+    } else if (slug === 'iut') {
+      category = 'Engineering';
+      board = 'IUT';
+    } else if (slug === 'butex') {
+      category = 'Engineering';
+      board = 'BUTEX';
+    } else if (slug === 'mist') {
+      category = 'Engineering';
+      board = 'MIST';
+    } else if (slug === 'medical') {
+      category = 'Medical';
+      board = 'MBBS National Admission';
+    } else if (slug === 'du-a-unit') {
+      category = 'DU';
+      board = 'DU Ka (Science Unit)';
+    } else if (slug === 'agri-cluster') {
+      category = 'Agri';
+      board = 'Agri Cluster (Combined)';
+    } else if (slug === 'gst' || slug === 'sust' || slug === 'bup-fst') {
+      category = 'GST';
+      board = slug === 'sust' ? 'SUST' : slug === 'bup-fst' ? 'BUP FST' : 'GST Science (A Unit)';
+    } else if (slug.endsWith('-board')) {
+      category = 'HSC';
+      const base = slug.replace(/-board$/, '');
+      board = `${base.charAt(0).toUpperCase() + base.slice(1)} Board`;
+    } else {
+      return null;
+    }
+
+    const sub = (segs[2] || '').toLowerCase();
+    const department: Department =
+      category === 'Medical' || category === 'Engineering'
+        ? 'Science'
+        : /bangla|english|ict/i.test(sub)
+          ? 'Common'
+          : 'Science';
+    return {
+      category,
+      board,
+      batch: 'HSC',
+      department,
+      label: `Proborton · ${segs.slice(1, 3).join('/').toUpperCase()}`,
+    };
+  } catch {
+    return null;
+  }
+}
+
 export async function megaHarvestAllSources(
   params: {
     targetPreset?: MegaHarvestPreset;
     batches?: BatchLevel[];
     departments?: Department[];
+    categories?: ExamCategory[];
+    includeBanglaMmluScience?: boolean;
   },
   onEvent: (ev: CrawlEvent) => void,
   signal?: AbortSignal
@@ -1319,29 +1528,50 @@ export async function megaHarvestAllSources(
     params.batches && params.batches.length > 0 ? params.batches : ['HSC', 'SSC']
   );
   const selectedDepts = new Set<Department>(
-    params.departments && params.departments.length > 0
-      ? params.departments
-      : ['Science', 'Arts', 'Commerce', 'Common']
+    params.departments && params.departments.length > 0 ? params.departments : ['Science']
   );
+  const selectedCats =
+    params.categories && params.categories.length > 0
+      ? new Set<ExamCategory>(params.categories)
+      : null;
+
+  // Persistent visited URL set (data/crawled_urls.json + existing DB sourceUrls)
+  const alreadyScrapedUrls = readCrawledUrls();
 
   const targetNewCap =
-    preset === 'max_15k' ? 22000 : preset === 'deep_10k' ? 12000 : 6500;
-  const obhyashCap = preset === 'max_15k' ? 360 : preset === 'deep_10k' ? 150 : 75;
-  const ourSchoolCap = preset === 'max_15k' ? 180 : preset === 'deep_10k' ? 90 : 40;
-  const sattPagesPerTrack = preset === 'max_15k' ? 25 : preset === 'deep_10k' ? 14 : 6;
-  const lessonKitsCap = preset === 'max_15k' ? 30 : preset === 'deep_10k' ? 20 : 12;
+    preset === 'max_15k' ? 40000 : preset === 'deep_10k' ? 20000 : 8000;
+  const ourSchoolCap = preset === 'max_15k' ? 800 : preset === 'deep_10k' ? 450 : 250;
+  const probortonCap = preset === 'max_15k' ? 950 : preset === 'deep_10k' ? 500 : 250;
+  const probortonQuestionCap = preset === 'max_15k' ? 120 : preset === 'deep_10k' ? 60 : 30;
+  const lessonKitsCap = preset === 'max_15k' ? 60 : preset === 'deep_10k' ? 35 : 20;
 
   onEvent({
     type: 'status',
     message:
-      'Discovering live sitemaps (Obhyash, OurSchool, LessonKits) & preparing direct CDN feeds...',
+      'Discovering unvisited sitemaps across AdmissionTestBD, Proborton (1,278 bank + 4,873 /question/ + 27 CQ), OurSchool (765+ chapters & pagination) & LessonKits...',
   });
 
-  const [obhyashLocs, ourSchoolLocs, lessonKitsLocs] = await Promise.all([
-    fetchSitemapLocs('https://obhyash.com'),
-    fetchSitemapLocs('https://ourschool.bd'),
-    fetchSitemapLocs('https://lessonkits.com'),
-  ]);
+  const [ourSchoolLocs, lessonKitsLocs, admLocs, probortonXml, probortonQXml, probortonCqXml] =
+    await Promise.all([
+      fetchSitemapLocs('https://ourschool.bd'),
+      fetchSitemapLocs('https://lessonkits.com'),
+      fetchSitemapLocs('https://admissiontestbd.com'),
+      fetchTextSafe('https://proborton.org/sitemap-question-bank.xml', 10000)
+        .then((r) => r.text)
+        .catch(() => ''),
+      fetchTextSafe('https://proborton.org/sitemap-questions-1.xml', 12000)
+        .then((r) => r.text)
+        .catch(() => ''),
+      fetchTextSafe('https://proborton.org/sitemap-cqs-1.xml', 10000)
+        .then((r) => r.text)
+        .catch(() => ''),
+    ]);
+
+  const probortonLocs = [...probortonXml.matchAll(/<loc>(.*?)<\/loc>/g)].map((m) => m[1].trim());
+  const probortonQLocs = [...probortonQXml.matchAll(/<loc>(.*?)<\/loc>/g)].map((m) => m[1].trim());
+  const probortonCqLocs = [...probortonCqXml.matchAll(/<loc>(.*?)<\/loc>/g)].map((m) =>
+    m[1].trim()
+  );
 
   type MegaTask =
     | {
@@ -1368,15 +1598,39 @@ export async function megaHarvestAllSources(
   const seenUrls = new Set<string>();
   const pushTask = (task: MegaTask) => {
     if (!selectedBatches.has(task.batch) || !selectedDepts.has(task.department)) return;
+    if (selectedCats && !selectedCats.has(task.category)) return;
     if (seenUrls.has(task.url)) return;
     seenUrls.add(task.url);
     tasks.push(task);
   };
 
-  // 1. Direct High-Yield Open Datasets (BEnQA 13 CSVs + BanglaMMedBench + HSC Bio JSONL)
+  // 1. AdmissionTestBD Verified Medical 2016–2026 Papers & Study Chapters
+  const admPast = admLocs
+    .filter((u) => u.includes('/bn/medical-admission/past-questions/20'))
+    .sort()
+    .reverse();
+  const admStudy = admLocs.filter((u) => u.includes('/bn/medical-admission/study/'));
+  const admOrdered = [...admPast, ...admStudy].filter((u) => !alreadyScrapedUrls.has(u));
+  for (const u of admOrdered) {
+    const seg = u.split('/').pop() || '';
+    pushTask({
+      kind: 'scrape',
+      label: u.includes('/past-questions/')
+        ? `AdmissionTestBD · MBBS ${seg}`
+        : `AdmissionTestBD · Medical Study`,
+      url: u,
+      category: 'Medical',
+      board: 'MBBS National Admission',
+      batch: 'HSC',
+      department: 'Science',
+    });
+  }
+
+  // 2. Official Verified Datasets (BEnQA 13 CSVs + BanglaMedQA Core BD MBBS/BDS CSV)
   const benqaSpec = OPEN_DATASET_SPECS.find((s) => s.id === 'gh-benqa-all');
   if (benqaSpec?.csvUrls) {
     for (const csv of benqaSpec.csvUrls) {
+      if (alreadyScrapedUrls.has(csv.url)) continue;
       const batch: BatchLevel = csv.category === 'SSC' ? 'SSC' : 'HSC';
       const department = inferDepartment(csv.subject, csv.category);
       pushTask({
@@ -1391,70 +1645,179 @@ export async function megaHarvestAllSources(
     }
   }
 
-  pushTask({
-    kind: 'dataset',
-    label: 'BanglaMMedBench Full CSV (~2,999 Medical MCQs)',
-    url: 'https://huggingface.co/datasets/ajwad-abrar/BanglaMedQA/resolve/main/BanglaMMedBench.csv',
-    category: 'Medical',
-    subject: 'Biology (জীববিজ্ঞান)',
-    batch: 'HSC',
-    department: 'Science',
-  });
-
-  if (preset !== 'standard_5k') {
+  const banglaMedQaUrl =
+    'https://huggingface.co/datasets/ajwad-abrar/BanglaMedQA/resolve/main/bangla-med-qa.csv';
+  if (!alreadyScrapedUrls.has(banglaMedQaUrl)) {
     pushTask({
       kind: 'dataset',
-      label: 'HSC Biology Full JSONL (10,000 Q&A)',
-      url: 'https://huggingface.co/datasets/3amthoughts/hsc-biology-bangla-dataset/resolve/main/dataset.jsonl',
-      category: 'HSC',
-      subject: 'Biology (জীববিজ্ঞান)',
+      label: 'BanglaMedQA Official BD Medical CSV (995 MCQs)',
+      url: banglaMedQaUrl,
+      category: 'Medical',
+      subject: 'Biology & Medical Science',
       batch: 'HSC',
       department: 'Science',
     });
   }
 
-  // 2. Obhyash Chapters (Prioritize Arts, Commerce, Common first so non-Science tracks fill cleanly!)
-  const obhyashPriority: Record<Department, number> = {
-    Arts: 0,
-    Commerce: 1,
-    Common: 2,
-    Science: 3,
-  };
-  const obhyashCandidates = obhyashLocs
-    .map((u) => ({ url: u, meta: classifyObhyashChapter(u) }))
-    .filter((x): x is { url: string; meta: NonNullable<ReturnType<typeof classifyObhyashChapter>> } =>
-      x.meta !== null &&
-      selectedBatches.has(x.meta.batch) &&
-      selectedDepts.has(x.meta.department)
-    )
-    .sort((a, b) => obhyashPriority[a.meta.department] - obhyashPriority[b.meta.department])
-    .slice(0, obhyashCap);
+  // 3A. Proborton.org Question-Bank Category/Year Sitemap (pre-filtered by selected tracks)
+  const pbParsed = probortonLocs
+    .map((u) => ({ url: u, meta: classifyProbortonUrl(u) }))
+    .filter(
+      (x): x is { url: string; meta: NonNullable<ReturnType<typeof classifyProbortonUrl>> } =>
+        x.meta !== null &&
+        selectedBatches.has(x.meta.batch) &&
+        selectedDepts.has(x.meta.department) &&
+        (!selectedCats || selectedCats.has(x.meta.category))
+    );
+  const pbUnscraped = pbParsed.filter((x) => !alreadyScrapedUrls.has(x.url));
 
-  for (const item of obhyashCandidates) {
+  const pbBuckets: Record<string, typeof pbUnscraped> = {
+    buet: [],
+    medical: [],
+    hscBoards: [],
+    otherEng: [],
+    varsity: [],
+  };
+  for (const item of pbUnscraped) {
+    if (item.url.includes('/buet')) pbBuckets.buet.push(item);
+    else if (item.meta.category === 'Medical') pbBuckets.medical.push(item);
+    else if (item.meta.category === 'HSC') pbBuckets.hscBoards.push(item);
+    else if (item.meta.category === 'Engineering') pbBuckets.otherEng.push(item);
+    else pbBuckets.varsity.push(item);
+  }
+  const pbInterleaved: typeof pbUnscraped = [];
+  const pbLists = [
+    pbBuckets.buet,
+    pbBuckets.medical,
+    pbBuckets.hscBoards,
+    pbBuckets.otherEng,
+    pbBuckets.varsity,
+  ];
+  let pbIdx = 0;
+  while (pbInterleaved.length < probortonCap) {
+    let pushed = false;
+    for (const list of pbLists) {
+      if (pbIdx < list.length && pbInterleaved.length < probortonCap) {
+        pbInterleaved.push(list[pbIdx]);
+        pushed = true;
+      }
+    }
+    if (!pushed) break;
+    pbIdx++;
+  }
+  for (const item of pbInterleaved) {
     pushTask({
       kind: 'scrape',
-      label: `Obhyash · ${item.meta.batch} ${item.meta.department} (${item.meta.subject})`,
+      label: item.meta.label,
       url: item.url,
-      category: item.meta.level,
-      board: 'All Boards',
-      subjectHint: item.meta.subject,
+      category: item.meta.category,
+      board: item.meta.board,
       batch: item.meta.batch,
       department: item.meta.department,
     });
   }
 
-  // 3. LessonKits CQ Sets (Creative Questions across Arts, Commerce, Science, Common)
-  const lkCandidates = lessonKitsLocs
-    .map((u) => ({ url: u, meta: classifyLessonKitsSlug(u) }))
-    .filter((x): x is { url: string; meta: NonNullable<ReturnType<typeof classifyLessonKitsSlug>> } =>
-      x.meta !== null &&
-      selectedBatches.has(x.meta.batch) &&
-      selectedDepts.has(x.meta.department)
-    )
-    .sort((a, b) => obhyashPriority[a.meta.department] - obhyashPriority[b.meta.department])
-    .slice(0, lessonKitsCap);
+  // 3B. Proborton.org 27 Full Creative CQ Pages (sitemap-cqs-1.xml)
+  if (selectedBatches.has('HSC') && (!selectedCats || selectedCats.has('HSC'))) {
+    for (const u of probortonCqLocs) {
+      if (alreadyScrapedUrls.has(u)) continue;
+      pushTask({
+        kind: 'scrape',
+        label: 'Proborton · HSC Creative CQ',
+        url: u,
+        category: 'HSC',
+        board: 'All Boards',
+        batch: 'HSC',
+        department: 'Science',
+      });
+    }
+  }
 
-  for (const item of lkCandidates) {
+  // 3C (Proborton Individual /question/... archive) moved after high-yield multi-question portals below so pagination runs fast.
+
+  // 4. OurSchool.bd Verified Chapters — filter by selected batch/dept/category BEFORE slicing to ourSchoolCap!
+  const osClassified = ourSchoolLocs
+    .map((u) => {
+      const dec = decodeURIComponent(u);
+      if (!dec.includes('/explore/') || dec.split('/').filter(Boolean).length < 4) return null;
+      let category: ExamCategory = 'HSC';
+      let batch: BatchLevel = 'HSC';
+      if (dec.includes('/SSC Exams/')) {
+        category = 'SSC';
+        batch = 'SSC';
+      } else if (dec.includes('/BUET')) {
+        category = 'Engineering';
+      } else if (dec.includes('/Varsity Ka/')) {
+        category = 'DU';
+      }
+      const department: Department = /Bangla|English|ICT/i.test(dec) ? 'Common' : 'Science';
+      return { url: u, dec, category, batch, department };
+    })
+    .filter(
+      (x): x is NonNullable<typeof x> =>
+        x !== null &&
+        !alreadyScrapedUrls.has(x.url) &&
+        selectedBatches.has(x.batch) &&
+        selectedDepts.has(x.department) &&
+        (!selectedCats || selectedCats.has(x.category))
+    );
+
+  const osBuckets: Record<string, typeof osClassified> = {
+    hsc: [],
+    eng: [],
+    ssc: [],
+    varsity: [],
+  };
+  for (const item of osClassified) {
+    if (item.category === 'SSC') osBuckets.ssc.push(item);
+    else if (item.category === 'Engineering') osBuckets.eng.push(item);
+    else if (item.category === 'DU') osBuckets.varsity.push(item);
+    else osBuckets.hsc.push(item);
+  }
+  const osInterleaved: typeof osClassified = [];
+  const bucketLists = [osBuckets.hsc, osBuckets.eng, osBuckets.ssc, osBuckets.varsity];
+  let idx = 0;
+  while (osInterleaved.length < ourSchoolCap) {
+    let addedAny = false;
+    for (const list of bucketLists) {
+      if (idx < list.length && osInterleaved.length < ourSchoolCap) {
+        osInterleaved.push(list[idx]);
+        addedAny = true;
+      }
+    }
+    if (!addedAny) break;
+    idx++;
+  }
+
+  for (const item of osInterleaved) {
+    pushTask({
+      kind: 'scrape',
+      label: `OurSchool · ${item.batch} ${item.category}`,
+      url: item.url,
+      category: item.category,
+      board:
+        item.category === 'DU'
+          ? 'DU Ka (Science Unit)'
+          : item.category === 'Engineering'
+            ? 'BUET / CKRUET'
+            : 'All Boards',
+      batch: item.batch,
+      department: item.department,
+    });
+  }
+
+  // 5. LessonKits Verified CQ Sets (সৃজনশীল)
+  const lkAll = lessonKitsLocs
+    .map((u) => ({ url: u, meta: classifyLessonKitsSlug(u) }))
+    .filter(
+      (x): x is { url: string; meta: NonNullable<ReturnType<typeof classifyLessonKitsSlug>> } =>
+        x.meta !== null &&
+        !alreadyScrapedUrls.has(x.url) &&
+        selectedBatches.has(x.meta.batch) &&
+        selectedDepts.has(x.meta.department) &&
+        (!selectedCats || selectedCats.has(x.meta.level))
+    );
+  for (const item of lkAll.slice(0, lessonKitsCap)) {
     pushTask({
       kind: 'scrape',
       label: `LessonKits CQ · ${item.meta.batch} ${item.meta.department}`,
@@ -1466,40 +1829,8 @@ export async function megaHarvestAllSources(
     });
   }
 
-  // 4. OurSchool.bd Sitemap Chapters
-  const ourSchoolFiltered = ourSchoolLocs
-    .filter((u) => {
-      const dec = decodeURIComponent(u);
-      return dec.includes('/explore/') && dec.split('/').filter(Boolean).length >= 4;
-    })
-    .slice(0, ourSchoolCap);
-
-  for (const u of ourSchoolFiltered) {
-    const dec = decodeURIComponent(u);
-    let category: ExamCategory = 'HSC';
-    let batch: BatchLevel = 'HSC';
-    if (dec.includes('/SSC Exams/')) {
-      category = 'SSC';
-      batch = 'SSC';
-    } else if (dec.includes('/BUET')) {
-      category = 'Engineering';
-    } else if (dec.includes('/Varsity Ka/')) {
-      category = 'DU';
-    }
-    const department: Department = /Bangla|English|ICT/i.test(dec) ? 'Common' : 'Science';
-    pushTask({
-      kind: 'scrape',
-      label: `OurSchool · ${batch} ${category}`,
-      url: u,
-      category,
-      board: category === 'DU' ? 'DU Ka (Science Unit)' : category === 'Engineering' ? 'BUET / CKRUET' : 'All Boards',
-      batch,
-      department,
-    });
-  }
-
-  // 5. Satt Academy Paginated Admission Archives (HSC Science)
-  const sattConfigs: Array<{
+  // 6. Satt Academy Public Track Landing Pages (?page=1 across 25 public Science/Eng/Med/Varsity tracks)
+  const sattPublicTracks: Array<{
     path: string;
     category: ExamCategory;
     board: string;
@@ -1508,80 +1839,74 @@ export async function megaHarvestAllSources(
     { path: '/ques-bank/mat/mcq', category: 'Medical', board: 'MBBS National Admission', label: 'Medical MAT' },
     { path: '/ques-bank/dat/mcq', category: 'Medical', board: 'BDS Dental Admission', label: 'Dental DAT' },
     { path: '/ques-bank/buet/mcq', category: 'Engineering', board: 'BUET', label: 'BUET' },
-    {
-      path: '/ques-bank/engineering-cluster-admission-test/mcq',
-      category: 'Engineering',
-      board: 'CKRUET (CUET-KUET-RUET)',
-      label: 'CKRUET',
-    },
+    { path: '/ques-bank/kuet/mcq', category: 'Engineering', board: 'KUET', label: 'KUET' },
+    { path: '/ques-bank/cuet/mcq', category: 'Engineering', board: 'CUET', label: 'CUET' },
+    { path: '/ques-bank/ruet/mcq', category: 'Engineering', board: 'RUET', label: 'RUET' },
+    { path: '/ques-bank/engineering-cluster-admission-test/mcq', category: 'Engineering', board: 'CKRUET (CUET-KUET-RUET)', label: 'CKRUET' },
     { path: '/ques-bank/dhaka-university/mcq', category: 'DU', board: 'DU Ka (Science Unit)', label: 'DU' },
-    {
-      path: '/ques-bank/rajshahi-university/mcq',
-      category: 'RU_CU',
-      board: 'Rajshahi University (RU)',
-      label: 'RU',
-    },
-    {
-      path: '/ques-bank/chittagong-university/mcq',
-      category: 'RU_CU',
-      board: 'Chattogram University (CU)',
-      label: 'CU',
-    },
-    {
-      path: '/ques-bank/agriculture-cluster-admission-test/mcq',
-      category: 'Agri',
-      board: 'Agri Cluster (Combined)',
-      label: 'Agri',
-    },
-    {
-      path: '/ques-bank/gucch-biswbidzalygst/mcq',
-      category: 'GST',
-      board: 'GST Science (A Unit)',
-      label: 'GST',
-    },
+    { path: '/ques-bank/rajshahi-university/mcq', category: 'RU_CU', board: 'Rajshahi University (RU)', label: 'RU' },
+    { path: '/ques-bank/chittagong-university/mcq', category: 'RU_CU', board: 'Chattogram University (CU)', label: 'CU' },
+    { path: '/ques-bank/jahangirnagar-university/mcq', category: 'RU_CU', board: 'Jahangirnagar University (JU)', label: 'JU' },
+    { path: '/ques-bank/jagannath-university/mcq', category: 'GST', board: 'Jagannath University (JnU)', label: 'JnU' },
+    { path: '/ques-bank/sust/mcq', category: 'GST', board: 'SUST', label: 'SUST' },
+    { path: '/ques-bank/mbstu/mcq', category: 'GST', board: 'MBSTU', label: 'MBSTU' },
+    { path: '/ques-bank/nstu/mcq', category: 'GST', board: 'NSTU', label: 'NSTU' },
+    { path: '/ques-bank/hstu/mcq', category: 'GST', board: 'HSTU', label: 'HSTU' },
+    { path: '/ques-bank/pstu/mcq', category: 'Agri', board: 'PSTU', label: 'PSTU' },
+    { path: '/ques-bank/pust/mcq', category: 'GST', board: 'PUST', label: 'PUST' },
+    { path: '/ques-bank/just/mcq', category: 'GST', board: 'JUST', label: 'JUST' },
+    { path: '/ques-bank/bsmrstu/mcq', category: 'GST', board: 'BSMRSTU', label: 'BSMRSTU' },
+    { path: '/ques-bank/khulna-university/mcq', category: 'GST', board: 'Khulna University (KU)', label: 'KU' },
+    { path: '/ques-bank/agriculture-cluster-admission-test/mcq', category: 'Agri', board: 'Agri Cluster (Combined)', label: 'Agri Cluster' },
+    { path: '/ques-bank/bangladesh-agricultural-university/mcq', category: 'Agri', board: 'BAU Mymensingh', label: 'BAU' },
+    { path: '/ques-bank/sylhet-agricultural-university/mcq', category: 'Agri', board: 'SAU Sylhet', label: 'SAU' },
+    { path: '/ques-bank/gucch-biswbidzalygst/mcq', category: 'GST', board: 'GST Science (A Unit)', label: 'GST' },
   ];
 
-  for (let p = 1; p <= sattPagesPerTrack; p++) {
-    for (const cfg of sattConfigs) {
-      const url = p === 1 ? `https://sattacademy.com${cfg.path}` : `https://sattacademy.com${cfg.path}?page=${p}`;
+  for (const cfg of sattPublicTracks) {
+    const url = `https://sattacademy.com${cfg.path}`;
+    if (alreadyScrapedUrls.has(url)) continue;
+    pushTask({
+      kind: 'scrape',
+      label: `Satt Academy · ${cfg.label}`,
+      url,
+      category: cfg.category,
+      board: cfg.board,
+      batch: 'HSC',
+      department: 'Science',
+    });
+  }
+
+  // 7. Proborton.org Individual /question/... Archive (small fast tail batch of highest-priority unvisited BD questions)
+  if (selectedBatches.has('HSC') && selectedDepts.has('Science')) {
+    const pbIndUnvisited = probortonQLocs.filter(
+      (u) => !alreadyScrapedUrls.has(u) && !/(iit-jee|jee-main|jee-advanced|neet)/i.test(u)
+    );
+    const prioritized = [...pbIndUnvisited].sort((a, b) => {
+      const score = (url: string) =>
+        /(buet|medical|mbbs|dhaka-board|physics|chemistry|math|calculus|vector|organic)/i.test(url)
+          ? 0
+          : 1;
+      return score(a) - score(b);
+    });
+    for (const u of prioritized.slice(0, probortonQuestionCap)) {
       pushTask({
         kind: 'scrape',
-        label: `Satt Academy · ${cfg.label} (p${p})`,
-        url,
-        category: cfg.category,
-        board: cfg.board,
+        label: 'Proborton · Individual Question Archive',
+        url: u,
+        category: selectedCats?.size === 1 ? Array.from(selectedCats)[0] : 'HSC',
+        board: 'AUTO',
         batch: 'HSC',
         department: 'Science',
       });
     }
   }
 
-  // 6. Proborton.org Exam Pages
-  const probortonConfigs: Array<{ slug: string; category: ExamCategory; board: string }> = [
-    { slug: 'buet/2024', category: 'Engineering', board: 'BUET' },
-    { slug: 'buet/2023', category: 'Engineering', board: 'BUET' },
-    { slug: 'ckruet/2023', category: 'Engineering', board: 'CKRUET (CUET-KUET-RUET)' },
-    { slug: 'medical', category: 'Medical', board: 'MBBS National Admission' },
-    { slug: 'du-a-unit', category: 'DU', board: 'DU Ka (Science Unit)' },
-    { slug: 'agri-cluster', category: 'Agri', board: 'Agri Cluster (Combined)' },
-    { slug: 'gst', category: 'GST', board: 'GST Science (A Unit)' },
-  ];
-  for (const pr of probortonConfigs) {
-    pushTask({
-      kind: 'scrape',
-      label: `Proborton · ${pr.slug.toUpperCase()}`,
-      url: `https://proborton.org/question-bank/${pr.slug}`,
-      category: pr.category,
-      board: pr.board,
-      batch: 'HSC',
-      department: 'Science',
-    });
-  }
-
-  if (tasks.length === 0) {
+  if (tasks.length === 0 && !params.includeBanglaMmluScience) {
     onEvent({
       type: 'complete',
-      message: 'No sources matched your Batch/Department selection.',
+      message:
+        'All matching unvisited portal URLs in this batch filter are already checked! Enable Bangla-MMLU Science Parquet or broaden tracks.',
       extractedCount: 0,
       savedCount: 0,
       skippedCount: 0,
@@ -1590,87 +1915,188 @@ export async function megaHarvestAllSources(
     return;
   }
 
-  onEvent({
-    type: 'links_discovered',
-    message: `Mega Harvest queued ${tasks.length} live sources/feeds across ${Array.from(selectedBatches).join(' & ')} (${Array.from(selectedDepts).join(', ')})...`,
-    urls: tasks.slice(0, 40).map((t) => t.url),
-    totalPages: tasks.length,
-  });
-
+  const visitedToPersist: string[] = [];
+  const discoveredPaginationTasks: MegaTask[] = [];
   let completed = 0;
   let totalExtracted = 0;
   let totalSaved = 0;
   let totalSkipped = 0;
 
-  await runWithConcurrency(
-    tasks,
-    5,
-    async (task) => {
-      if (signal?.aborted || totalSaved >= targetNewCap) return;
-      try {
-        let extracted = 0;
-        let savedCount = 0;
-        let skippedCount = 0;
+  if (tasks.length > 0) {
+    onEvent({
+      type: 'links_discovered',
+      message: `Mega Harvest queued ${tasks.length} unvisited sources (${
+        selectedCats ? Array.from(selectedCats).join(', ') : Array.from(selectedBatches).join(' & ')
+      }) at 12x concurrency...`,
+      urls: tasks.slice(0, 40).map((t) => t.url),
+      totalPages: tasks.length,
+    });
 
-        if (task.kind === 'dataset') {
-          const res = await importDatasetFeed({
-            feedUrl: task.url,
-            defaultCategory: task.category,
-            defaultSubject: task.subject,
+    await runWithConcurrency(
+      tasks,
+      12,
+      async (task) => {
+        if (signal?.aborted || totalSaved >= targetNewCap) return;
+        try {
+          let extracted = 0;
+          let savedCount = 0;
+          let skippedCount = 0;
+
+          if (task.kind === 'dataset') {
+            const res = await importDatasetFeed({
+              feedUrl: task.url,
+              defaultCategory: task.category,
+              defaultSubject: task.subject,
+            });
+            extracted = res.parsedCount;
+            savedCount = res.savedCount;
+            skippedCount = res.skippedCount;
+          } else {
+            const scraped = await scrapeUrlQuestions(task.url, {
+              level: selectedCats?.size === 1 && task.label.includes('Individual')
+                ? undefined
+                : task.category,
+              board: task.board === 'AUTO' ? undefined : task.board,
+              subject: task.subjectHint,
+            });
+            extracted = scraped.questions.length;
+            if (scraped.questions.length > 0) {
+              const saved = saveQuestions(scraped.questions);
+              savedCount = saved.added.length;
+              skippedCount = saved.skippedDuplicates;
+            }
+            if (scraped.discoveredLinks && scraped.discoveredLinks.length > 0) {
+              for (const subUrl of scraped.discoveredLinks) {
+                if (!alreadyScrapedUrls.has(subUrl) && !seenUrls.has(subUrl)) {
+                  seenUrls.add(subUrl);
+                  discoveredPaginationTasks.push({
+                    ...task,
+                    label: `${task.label} (Page)`,
+                    url: subUrl,
+                  });
+                }
+              }
+            }
+          }
+
+          visitedToPersist.push(task.url);
+          if (visitedToPersist.length >= 25) {
+            markCrawledUrls(visitedToPersist.splice(0, visitedToPersist.length));
+          }
+
+          totalExtracted += extracted;
+          totalSaved += savedCount;
+          totalSkipped += skippedCount;
+          completed += 1;
+
+          onEvent({
+            type: 'page_done',
+            message: `${task.label}: ${extracted} parsed (+${savedCount} new, ${skippedCount} dupes skipped)`,
+            url: task.url,
+            pageIndex: completed,
+            totalPages: tasks.length,
+            extractedCount: extracted,
+            savedCount,
+            skippedCount,
           });
-          extracted = res.parsedCount;
-          savedCount = res.savedCount;
-          skippedCount = res.skippedCount;
-        } else {
+        } catch (err) {
+          completed += 1;
+          onEvent({
+            type: 'page_error',
+            message: `${task.label}: ${err instanceof Error ? err.message : 'Failed'}`,
+            url: task.url,
+            pageIndex: completed,
+            totalPages: tasks.length,
+          });
+        }
+      },
+      {
+        signal,
+        shouldStop: () => totalSaved >= targetNewCap,
+      }
+    );
+  }
+
+  // Phase 2: Crawl any newly discovered OurSchool ?page=2..N pagination pages!
+  const cappedPagination = discoveredPaginationTasks.slice(0, ourSchoolCap);
+  if (cappedPagination.length > 0 && !signal?.aborted && totalSaved < targetNewCap) {
+    onEvent({
+      type: 'status',
+      message: `Discovered ${cappedPagination.length} OurSchool paginated sub-pages (?page=2..N). Harvesting at 12x concurrency...`,
+    });
+    const combinedTotal = tasks.length + cappedPagination.length;
+
+    await runWithConcurrency(
+      cappedPagination,
+      12,
+      async (task) => {
+        if (signal?.aborted || totalSaved >= targetNewCap || task.kind !== 'scrape') return;
+        try {
           const scraped = await scrapeUrlQuestions(task.url, {
             level: task.category,
             board: task.board,
-            subject: task.subjectHint,
           });
-          extracted = scraped.questions.length;
+          let savedCount = 0;
+          let skippedCount = 0;
           if (scraped.questions.length > 0) {
             const saved = saveQuestions(scraped.questions);
             savedCount = saved.added.length;
             skippedCount = saved.skippedDuplicates;
           }
+          visitedToPersist.push(task.url);
+          totalExtracted += scraped.questions.length;
+          totalSaved += savedCount;
+          totalSkipped += skippedCount;
+          completed += 1;
+
+          onEvent({
+            type: 'page_done',
+            message: `${task.label}: ${scraped.questions.length} parsed (+${savedCount} new)`,
+            url: task.url,
+            pageIndex: completed,
+            totalPages: combinedTotal,
+            extractedCount: scraped.questions.length,
+            savedCount,
+            skippedCount,
+          });
+        } catch {
+          completed += 1;
         }
-
-        totalExtracted += extracted;
-        totalSaved += savedCount;
-        totalSkipped += skippedCount;
-        completed += 1;
-
-        onEvent({
-          type: 'page_done',
-          message: `${task.label}: ${extracted} parsed (+${savedCount} new, ${skippedCount} dupes skipped)`,
-          url: task.url,
-          pageIndex: completed,
-          totalPages: tasks.length,
-          extractedCount: extracted,
-          savedCount,
-          skippedCount,
-        });
-      } catch (err) {
-        completed += 1;
-        onEvent({
-          type: 'page_error',
-          message: `${task.label}: ${err instanceof Error ? err.message : 'Failed'}`,
-          url: task.url,
-          pageIndex: completed,
-          totalPages: tasks.length,
-        });
+      },
+      {
+        signal,
+        shouldStop: () => totalSaved >= targetNewCap,
       }
-    },
-    {
-      signal,
-      shouldStop: () => totalSaved >= targetNewCap,
-    }
-  );
+    );
+  }
+
+  if (visitedToPersist.length > 0) {
+    markCrawledUrls(visitedToPersist);
+  }
+
+  // Phase 3: Optional fast Bangla-MMLU Science Parquet import (~4s)
+  if (params.includeBanglaMmluScience && !signal?.aborted) {
+    onEvent({
+      type: 'status',
+      message: 'Streaming Bangla-MMLU Science + ICT Parquet splits (~35k+ Science MCQs)...',
+    });
+    await importOpenDatasetBulk(
+      { presetId: 'hf-bangla-mmlu-science' },
+      (ev) => {
+        if (ev.type === 'page_done') {
+          totalExtracted += ev.extractedCount ?? 0;
+          totalSaved += ev.savedCount ?? 0;
+          totalSkipped += ev.skippedCount ?? 0;
+        }
+        if (ev.type !== 'complete') onEvent(ev);
+      }
+    );
+  }
 
   const finalStats = getQuestionStats();
   const stopReason = signal?.aborted
-    ? 'Mega Harvest stopped by user.'
-    : `Mega Harvest complete! Added +${totalSaved} new unique questions (${totalExtracted} parsed, ${totalSkipped} duplicates skipped). Bank total: ${finalStats.total}.`;
+    ? 'Mega Harvest stopped by user (visited progress saved).'
+    : `Mega Harvest complete! Added +${totalSaved} verified unique questions (${totalExtracted} parsed, ${totalSkipped} duplicates skipped). Bank total: ${finalStats.total}.`;
 
   onEvent({
     type: 'complete',
@@ -1681,4 +2107,201 @@ export async function megaHarvestAllSources(
     totalBankCount: finalStats.total,
   });
 }
+
+const CHORCHA_SCIENCE_URL_REGEX =
+  /(ভেক্টর|স্কেলার|নিউটন|গতি|ত্বরণ|বল|ভরবেগ|তরঙ্গ|তড়িৎ|চৌম্বক|আলোক|প্রতিসরণ|তাপ|গ্যাস|ফোটন|পরমাণু|মোল|বিক্রিয়া|জারণ|বিজারণ|অ্যালকেন|অ্যালকিন|বেনজিন|অ্যাসিড|অম্ল|ক্ষার|হাইড্রোকার্বন|ইলেকট্রন|দ্রবণ|দ্রাব্যতা|সমযোজী|আয়নিক|জৈব|এনজাইম|হরমোন|ডিএনএ|আরএনএ|রক্ত|হৃৎপিণ্ড|মস্তিষ্ক|কোষ|মাইটোসিস|মিয়োসিস|সালোকসংশ্লেষণ|শালোকসংশ্লেষণ|উদ্ভিদ|প্রাণী|ভাইরাস|ব্যাকটেরিয়া|ঘাসফড়িং|ম্যালেরিয়া|জিন|ম্যাট্রিক্স|নির্ণায়ক|সমাকলন|অন্তরীকরণ|ত্রিকোণমিতি|বৃত্ত|সরলরেখা|পরাবৃত্ত|জটিল|বিন্যাস|সমাবেশ|সম্ভাব্যতা|অক্টাল|বাইনারি|হেক্সাডেসিমাল|লজিক|বুলিয়ান|এইচটিএমএল|ডাটাবেস|টপোলজি|ব্যান্ডউইথ|ফ্লোচার্ট|প্রোগ্রামিং|অ্যালগরিদম|পদার্থ|রসায়ন|জীববিজ্ঞান|উচ্চতর|buet|ckruet|kuet|cuet|ruet|medical|mbbs|afmc|physics|chemistry|biology|math|calculus|vector|organic|matrix|dna|rna|enzyme|cell)/i;
+
+let cachedChorchaSitemaps: string[] | null = null;
+
+async function fetchChorchaQuestionUrls(
+  limit: number,
+  keyword?: string
+): Promise<string[]> {
+  if (!cachedChorchaSitemaps) {
+    // Load sitemaps 1..9 concurrently (~460,000+ public /question/... URLs)
+    const sitemapIndices = [1, 2, 3, 4, 5, 6, 7, 8, 9];
+    const allLocs: string[] = [];
+    await runWithConcurrency(sitemapIndices, 4, async (idx) => {
+      try {
+        const { text } = await fetchTextSafe(
+          `https://chorcha.net/sitemaps/sitemap/${idx}.xml`,
+          12000
+        );
+        const matches = text.matchAll(/<loc>(https:\/\/chorcha\.net\/question\/[^<]+)<\/loc>/g);
+        for (const m of matches) {
+          allLocs.push(m[1].trim());
+        }
+      } catch {
+        // ignore single shard failure
+      }
+    });
+    cachedChorchaSitemaps = allLocs;
+  }
+
+  const alreadyVisited = readCrawledUrls();
+  const kwLower = keyword?.trim().toLowerCase() ?? '';
+  const selected: string[] = [];
+
+  for (const u of cachedChorchaSitemaps) {
+    if (alreadyVisited.has(u)) continue;
+    let decoded = u;
+    try {
+      decoded = decodeURIComponent(u);
+    } catch {
+      // keep raw
+    }
+    if (kwLower) {
+      if (!decoded.toLowerCase().includes(kwLower)) continue;
+    } else if (!CHORCHA_SCIENCE_URL_REGEX.test(decoded)) {
+      continue;
+    }
+    selected.push(u);
+    if (selected.length >= limit) break;
+  }
+
+  return selected;
+}
+
+export async function harvestChorchaPublicArchive(
+  params: {
+    targetCount?: number;
+    keyword?: string;
+    scienceOnly?: boolean;
+  },
+  onEvent: (ev: CrawlEvent) => void,
+  signal?: AbortSignal
+): Promise<void> {
+  const targetCount = Math.min(Math.max(params.targetCount ?? 300, 20), 5000);
+  const scienceOnly = params.scienceOnly ?? true;
+
+  onEvent({
+    type: 'status',
+    message:
+      'Loading Chorcha public sitemaps (460,000+ indexed /question/ URLs across 9 shards) & filtering Science/Admission topics...',
+  });
+
+  const alreadyVisited = readCrawledUrls();
+  const rawUrls = await fetchChorchaQuestionUrls(
+    targetCount * 2,
+    params.keyword?.trim() || undefined
+  );
+
+  // When keyword wasn't Science-filtered (or if user explicitly searched without Science filter)
+  const urls = rawUrls.slice(0, targetCount);
+
+  if (urls.length === 0) {
+    onEvent({
+      type: 'complete',
+      message: 'No matching unvisited Chorcha /question/ URLs found for that filter.',
+      extractedCount: 0,
+      savedCount: 0,
+      skippedCount: 0,
+      totalBankCount: getQuestionStats().total,
+    });
+    return;
+  }
+
+  onEvent({
+    type: 'links_discovered',
+    message: `Queued ${urls.length} unvisited Chorcha public question pages (3x paced concurrency to avoid 429)...`,
+    urls: urls.slice(0, 30),
+    totalPages: urls.length,
+  });
+
+  let completed = 0;
+  let totalExtracted = 0;
+  let totalSaved = 0;
+  let totalSkipped = 0;
+  const visitedBatch: string[] = [];
+  const draftBuffer: DraftQuestion[] = [];
+
+  await runWithConcurrency(
+    urls,
+    3,
+    async (url) => {
+      if (signal?.aborted) return;
+      try {
+        const res = await scrapeUrlQuestions(url, {});
+        const filtered = scienceOnly
+          ? res.questions.filter((q) => {
+              const norm = normalizeQuestionTaxonomy(q);
+              return (
+                norm.department === 'Science' ||
+                norm.level === 'Medical' ||
+                norm.level === 'Engineering' ||
+                norm.subject.includes('ICT')
+              );
+            })
+          : res.questions;
+
+        totalExtracted += filtered.length;
+        if (filtered.length > 0) {
+          draftBuffer.push(...filtered);
+        }
+        if (draftBuffer.length >= 30) {
+          const saved = saveQuestions(draftBuffer.splice(0, draftBuffer.length));
+          totalSaved += saved.added.length;
+          totalSkipped += saved.skippedDuplicates;
+        }
+
+        if (!alreadyVisited.has(url)) {
+          visitedBatch.push(url);
+          if (visitedBatch.length >= 40) {
+            markCrawledUrls(visitedBatch.splice(0, visitedBatch.length));
+          }
+        }
+
+        completed += 1;
+        if (completed % 10 === 0 || completed === urls.length) {
+          onEvent({
+            type: 'page_done',
+            message: `Chorcha Public [${completed}/${urls.length}]: ${totalExtracted} parsed (+${totalSaved} saved so far)`,
+            url,
+            pageIndex: completed,
+            totalPages: urls.length,
+            extractedCount: filtered.length,
+            savedCount: totalSaved,
+            skippedCount: totalSkipped,
+          });
+        }
+        await new Promise((r) => setTimeout(r, 150));
+      } catch (err) {
+        completed += 1;
+        if (completed % 15 === 0) {
+          onEvent({
+            type: 'page_error',
+            message: err instanceof Error ? err.message : 'Chorcha fetch error',
+            url,
+            pageIndex: completed,
+            totalPages: urls.length,
+          });
+        }
+        await new Promise((r) => setTimeout(r, 350));
+      }
+    },
+    { signal }
+  );
+
+  if (draftBuffer.length > 0) {
+    const saved = saveQuestions(draftBuffer.splice(0, draftBuffer.length));
+    totalSaved += saved.added.length;
+    totalSkipped += saved.skippedDuplicates;
+  }
+  if (visitedBatch.length > 0) {
+    markCrawledUrls(visitedBatch);
+  }
+
+  const finalStats = getQuestionStats();
+  onEvent({
+    type: 'complete',
+    message: signal?.aborted
+      ? `Chorcha harvest stopped (+${totalSaved} saved). Bank total: ${finalStats.total}.`
+      : `Chorcha Public Harvest finished! +${totalSaved} verified unique questions added (${totalExtracted} parsed, ${totalSkipped} duplicates skipped). Bank total: ${finalStats.total}.`,
+    extractedCount: totalExtracted,
+    savedCount: totalSaved,
+    skippedCount: totalSkipped,
+    totalBankCount: finalStats.total,
+  });
+}
+
 

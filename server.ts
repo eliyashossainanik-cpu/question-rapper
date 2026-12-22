@@ -3,9 +3,11 @@ import express from 'express';
 import path from 'path';
 import {
   deleteQuestion,
+  getCoverageMatrix,
   getQuestionStats,
   normalizeAndDedupeAll,
   queryQuestions,
+  queryQuestionsPaginated,
   saveQuestions,
   toCsv,
   toExcelWorkbook,
@@ -13,11 +15,17 @@ import {
   toTypeScript,
   updateQuestion,
 } from './server/store.ts';
-import { harvestFromWeb, parseRawContent, scrapeUrlQuestions } from './server/scraper.ts';
+import {
+  fetchEducatumCatalog,
+  harvestFromWeb,
+  parseRawContent,
+  scrapeUrlQuestions,
+} from './server/scraper.ts';
 import {
   collectAllVerifiedSources,
   crawlSiteMultiPage,
   deepCrawlWebSources,
+  harvestChorchaPublicArchive,
   importDatasetFeed,
   importOpenDatasetBulk,
   megaHarvestAllSources,
@@ -29,11 +37,76 @@ import type { BatchLevel, Department, ExamCategory, QuestionType } from './src/t
 const app = express();
 const PORT = 3000;
 
-app.use(express.json({ limit: '15mb' }));
+app.use(express.json({ limit: '25mb' }));
 
-// List & filter questions
+// List & filter questions (supports ?limit=&offset= for fast scalable UI loading)
 app.get('/api/questions', (req, res) => {
   try {
+    const batch = req.query.batch as BatchLevel | 'ALL' | undefined;
+    const department = req.query.department as Department | 'ALL' | undefined;
+    const level = req.query.level as ExamCategory | 'ALL' | undefined;
+    const type = req.query.type as QuestionType | 'ALL' | undefined;
+    const subject = req.query.subject as string | undefined;
+    const board = req.query.board as string | undefined;
+    const yearRaw = req.query.year as string | undefined;
+    const search = req.query.search as string | undefined;
+    const limitRaw = Number(req.query.limit);
+    const offsetRaw = Number(req.query.offset);
+
+    const result = queryQuestionsPaginated({
+      batch: batch || 'ALL',
+      department: department || 'ALL',
+      level: level || 'ALL',
+      type: type || 'ALL',
+      subject: subject || 'ALL',
+      board: board || 'ALL',
+      year: yearRaw && yearRaw !== 'ALL' ? Number(yearRaw) : 'ALL',
+      search,
+      limit: Number.isFinite(limitRaw) && limitRaw > 0 ? limitRaw : undefined,
+      offset: Number.isFinite(offsetRaw) && offsetRaw >= 0 ? offsetRaw : undefined,
+    });
+
+    res.json(result);
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load questions' });
+  }
+});
+
+// Stats endpoint
+app.get('/api/stats', (_req, res) => {
+  try {
+    res.json(getQuestionStats());
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to compute stats' });
+  }
+});
+
+// Coverage Matrix endpoint (2000-2026 Year x Track x Subject breakdown)
+app.get('/api/coverage-matrix', (_req, res) => {
+  try {
+    res.json(getCoverageMatrix());
+  } catch (err) {
+    res
+      .status(500)
+      .json({ error: err instanceof Error ? err.message : 'Failed to compute coverage matrix' });
+  }
+});
+
+// Normalize & purge duplicates across entire database
+app.post('/api/questions/dedupe', (_req, res) => {
+  try {
+    const summary = normalizeAndDedupeAll();
+    const stats = getQuestionStats();
+    res.json({ ...summary, stats });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Deduplication failed' });
+  }
+});
+
+// Export XLSX, CSV, JSON, SQL, or TypeScript
+app.get('/api/export', (req, res) => {
+  try {
+    const format = String(req.query.format ?? 'json').toLowerCase();
     const batch = req.query.batch as BatchLevel | 'ALL' | undefined;
     const department = req.query.department as Department | 'ALL' | undefined;
     const level = req.query.level as ExamCategory | 'ALL' | undefined;
@@ -52,47 +125,6 @@ app.get('/api/questions', (req, res) => {
       board: board || 'ALL',
       year: yearRaw && yearRaw !== 'ALL' ? Number(yearRaw) : 'ALL',
       search,
-    });
-
-    res.json({ questions: items, total: items.length });
-  } catch (err) {
-    res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load questions' });
-  }
-});
-
-// Stats endpoint
-app.get('/api/stats', (_req, res) => {
-  try {
-    res.json(getQuestionStats());
-  } catch (err) {
-    res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to compute stats' });
-  }
-});
-
-// Normalize & purge duplicates across entire database
-app.post('/api/questions/dedupe', (_req, res) => {
-  try {
-    const summary = normalizeAndDedupeAll();
-    const stats = getQuestionStats();
-    res.json({ ...summary, stats });
-  } catch (err) {
-    res.status(500).json({ error: err instanceof Error ? err.message : 'Deduplication failed' });
-  }
-});
-
-// Export JSON or CSV
-app.get('/api/export', (req, res) => {
-  try {
-    const format = String(req.query.format ?? 'json').toLowerCase();
-    const batch = req.query.batch as BatchLevel | 'ALL' | undefined;
-    const department = req.query.department as Department | 'ALL' | undefined;
-    const level = req.query.level as ExamCategory | 'ALL' | undefined;
-    const subject = req.query.subject as string | undefined;
-    const items = queryQuestions({
-      batch: batch || 'ALL',
-      department: department || 'ALL',
-      level: level || 'ALL',
-      subject: subject || 'ALL',
     });
 
     if (format === 'xlsx' || format === 'excel') {
@@ -306,10 +338,11 @@ app.post('/api/deep-crawl', async (req, res) => {
 // Pipeline 6: External JSON / JSONL / CSV Dataset Importer
 app.post('/api/import-feed', async (req, res) => {
   try {
-    const { feedUrl, rawContent, defaultCategory, defaultSubject } = req.body ?? {};
+    const { feedUrl, rawContent, records, defaultCategory, defaultSubject } = req.body ?? {};
     const result = await importDatasetFeed({
       feedUrl,
       rawContent,
+      records: Array.isArray(records) ? records : undefined,
       defaultCategory: defaultCategory || 'HSC',
       defaultSubject: defaultSubject || 'General',
     });
@@ -400,12 +433,15 @@ app.post('/api/mega-harvest', async (req, res) => {
   };
 
   try {
-    const { targetPreset, batches, departments } = req.body ?? {};
+    const { targetPreset, batches, departments, categories, includeBanglaMmluScience } =
+      req.body ?? {};
     await megaHarvestAllSources(
       {
         targetPreset: (targetPreset as MegaHarvestPreset) || 'standard_5k',
         batches: Array.isArray(batches) ? batches : undefined,
         departments: Array.isArray(departments) ? departments : undefined,
+        categories: Array.isArray(categories) ? categories : undefined,
+        includeBanglaMmluScience: Boolean(includeBanglaMmluScience),
       },
       sendEvent,
       abortController.signal
@@ -417,6 +453,59 @@ app.post('/api/mega-harvest', async (req, res) => {
     });
   }
   if (!res.writableEnded) res.end();
+});
+
+// Pipeline 10: Chorcha Public Sitemap Harvester (410,000+ indexed /question/... pages via SSE)
+app.post('/api/chorcha-harvest', async (req, res) => {
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Connection', 'keep-alive');
+
+  const abortController = new AbortController();
+  res.on('close', () => {
+    if (!res.writableEnded) {
+      abortController.abort();
+    }
+  });
+
+  const sendEvent = (ev: CrawlEvent) => {
+    if (!res.writableEnded) {
+      res.write(`data: ${JSON.stringify(ev)}\n\n`);
+    }
+  };
+
+  try {
+    const { targetCount, keyword, scienceOnly } = req.body ?? {};
+    await harvestChorchaPublicArchive(
+      {
+        targetCount: targetCount ? Number(targetCount) : 300,
+        keyword: typeof keyword === 'string' ? keyword : undefined,
+        scienceOnly: scienceOnly !== false,
+      },
+      sendEvent,
+      abortController.signal
+    );
+  } catch (err) {
+    sendEvent({
+      type: 'error',
+      message: err instanceof Error ? err.message : 'Chorcha harvest failed',
+    });
+  }
+  if (!res.writableEnded) res.end();
+});
+
+// Educatum MCQ World live public catalog (groups -> subjects -> chapters + counts)
+app.get('/api/educatum/catalog', async (req, res) => {
+  try {
+    const groupId = req.query.groupId ? Number(req.query.groupId) : undefined;
+    const subjectId = req.query.subjectId ? Number(req.query.subjectId) : undefined;
+    const catalog = await fetchEducatumCatalog({ groupId, subjectId });
+    return res.json(catalog);
+  } catch (err) {
+    return res
+      .status(502)
+      .json({ error: err instanceof Error ? err.message : 'Failed to load Educatum catalog' });
+  }
 });
 
 async function startServer() {

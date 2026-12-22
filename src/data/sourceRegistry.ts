@@ -33,10 +33,12 @@ export interface OpenDatasetSpec {
   subject: string;
   totalRowsLabel: string;
   description: string;
-  type: 'hf_paginated' | 'github_csv_list' | 'direct_url_list';
+  type: 'hf_paginated' | 'hf_parquet' | 'github_csv_list' | 'direct_url_list';
   datasetId?: string;
   split?: string;
   maxRowsAvailable?: number;
+  scienceOnly?: boolean;
+  parquetUrls?: Array<{ split: string; url: string }>;
   csvUrls?: Array<{ label: string; category: ExamCategory; subject: string; url: string }>;
   sampleUrl: string;
 }
@@ -44,27 +46,21 @@ export interface OpenDatasetSpec {
 export const OPEN_DATASET_SPECS: OpenDatasetSpec[] = [
   {
     id: 'hf-banglamedqa',
-    name: 'BanglaMedQA (Medical / Dental / AFMC)',
+    name: 'BanglaMedQA (Real MBBS / BDS / AFMC)',
     provider: 'Hugging Face',
     category: 'Medical',
-    subject: 'Biology & Medical Science',
-    totalRowsLabel: '2,999 MCQs',
-    description: 'MBBS, BDS & AFMC past admission MCQs (1990–2024) via direct CSV (no rate limits).',
+    subject: 'Biology, Chemistry & Physics',
+    totalRowsLabel: '995 MCQs',
+    description: 'Genuine Bangladesh MBBS, BDS & AFMC past admission MCQs with Bangla explanations.',
     type: 'direct_url_list',
     sampleUrl:
-      'https://huggingface.co/datasets/ajwad-abrar/BanglaMedQA/resolve/main/BanglaMMedBench.csv',
+      'https://huggingface.co/datasets/ajwad-abrar/BanglaMedQA/resolve/main/bangla-med-qa.csv',
     csvUrls: [
       {
-        label: 'BanglaMedQA Core CSV',
+        label: 'BanglaMedQA Official BD Medical CSV (995)',
         category: 'Medical',
         subject: 'Biology & Medical Science',
         url: 'https://huggingface.co/datasets/ajwad-abrar/BanglaMedQA/resolve/main/bangla-med-qa.csv',
-      },
-      {
-        label: 'BanglaMMedBench Full CSV (~3,000)',
-        category: 'Medical',
-        subject: 'Biology & Medical Science',
-        url: 'https://huggingface.co/datasets/ajwad-abrar/BanglaMedQA/resolve/main/BanglaMMedBench.csv',
       },
     ],
   },
@@ -74,9 +70,9 @@ export const OPEN_DATASET_SPECS: OpenDatasetSpec[] = [
     provider: 'GitHub',
     category: 'HSC',
     subject: 'Physics, Chemistry, Math & Biology',
-    totalRowsLabel: '12,086 MCQs (13 CSVs)',
+    totalRowsLabel: '4,603 MCQs (13 CSVs)',
     description:
-      'Parallel Bengali & English NCTB 10th (SSC) & 12th (HSC) Physics, Chemistry, Math I/II, Biology I/II MCQs.',
+      'Verified NCTB 10th (SSC) & 12th (HSC) Physics, Chemistry, Math I/II, Biology I/II MCQs.',
     type: 'github_csv_list',
     sampleUrl:
       'https://raw.githubusercontent.com/sheikhshafayat/BEnQA/master/data/BEnQA/12th-Physics-I.csv',
@@ -162,39 +158,62 @@ export const OPEN_DATASET_SPECS: OpenDatasetSpec[] = [
     ],
   },
   {
-    id: 'hf-bangla-mmlu',
-    name: 'Bangla-MMLU (All Academic Subjects)',
+    id: 'hf-bangla-mmlu-science',
+    name: 'Bangla-MMLU Science & ICT (Full Parquet)',
     provider: 'Hugging Face',
     category: 'HSC',
-    subject: 'Bangla, English, Science & GK',
-    totalRowsLabel: '87,869 MCQs',
-    description: 'Massive Bengali academic MCQ benchmark (rate-limited batches via HF API).',
-    type: 'hf_paginated',
+    subject: 'Physics, Chemistry, Biology, Math & ICT',
+    totalRowsLabel: '~35k+ Science MCQs',
+    description:
+      'Downloads all 3 Parquet splits (87,869 rows) in ~4s and keeps Science + ICT questions tagged cleanly.',
+    type: 'hf_parquet',
     datasetId: 'hishab/bangla-mmlu',
-    split: 'test',
-    maxRowsAvailable: 14750,
-    sampleUrl:
-      'https://datasets-server.huggingface.co/rows?dataset=hishab%2Fbangla-mmlu&config=default&split=test&offset=0&length=100',
-  },
-  {
-    id: 'hf-hsc-biology',
-    name: 'HSC Biology Bangla Dataset',
-    provider: 'Hugging Face',
-    category: 'HSC',
-    subject: 'Biology (জীববিজ্ঞান)',
-    totalRowsLabel: '10,000 Q&A',
-    description: 'Direct JSONL stream of HSC Biology chapter-wise questions & Bangla written answers.',
-    type: 'direct_url_list',
-    sampleUrl:
-      'https://huggingface.co/datasets/3amthoughts/hsc-biology-bangla-dataset/resolve/main/dataset.jsonl',
-    csvUrls: [
+    scienceOnly: true,
+    parquetUrls: [
       {
-        label: 'HSC Biology Full JSONL (10,000 Q&A)',
-        category: 'HSC',
-        subject: 'Biology (জীববিজ্ঞান)',
-        url: 'https://huggingface.co/datasets/3amthoughts/hsc-biology-bangla-dataset/resolve/main/dataset.jsonl',
+        split: 'dev',
+        url: 'https://huggingface.co/datasets/hishab/bangla-mmlu/resolve/refs%2Fconvert%2Fparquet/default/dev/0000.parquet',
+      },
+      {
+        split: 'test',
+        url: 'https://huggingface.co/datasets/hishab/bangla-mmlu/resolve/refs%2Fconvert%2Fparquet/default/test/0000.parquet',
+      },
+      {
+        split: 'validation',
+        url: 'https://huggingface.co/datasets/hishab/bangla-mmlu/resolve/refs%2Fconvert%2Fparquet/default/validation/0000.parquet',
       },
     ],
+    sampleUrl:
+      'https://huggingface.co/datasets/hishab/bangla-mmlu/resolve/refs%2Fconvert%2Fparquet/default/test/0000.parquet',
+  },
+  {
+    id: 'hf-bangla-mmlu',
+    name: 'Bangla-MMLU Full Archive (All Subjects)',
+    provider: 'Hugging Face',
+    category: 'HSC',
+    subject: 'Physics, Chem, Bio, Math, Bangla, Eng & GK',
+    totalRowsLabel: '87,869 MCQs',
+    description:
+      'Complete 87,869 Bengali academic MCQs imported directly via Hugging Face Parquet in ~5 seconds.',
+    type: 'hf_parquet',
+    datasetId: 'hishab/bangla-mmlu',
+    scienceOnly: false,
+    parquetUrls: [
+      {
+        split: 'dev',
+        url: 'https://huggingface.co/datasets/hishab/bangla-mmlu/resolve/refs%2Fconvert%2Fparquet/default/dev/0000.parquet',
+      },
+      {
+        split: 'test',
+        url: 'https://huggingface.co/datasets/hishab/bangla-mmlu/resolve/refs%2Fconvert%2Fparquet/default/test/0000.parquet',
+      },
+      {
+        split: 'validation',
+        url: 'https://huggingface.co/datasets/hishab/bangla-mmlu/resolve/refs%2Fconvert%2Fparquet/default/validation/0000.parquet',
+      },
+    ],
+    sampleUrl:
+      'https://huggingface.co/datasets/hishab/bangla-mmlu/resolve/refs%2Fconvert%2Fparquet/default/validation/0000.parquet',
   },
 ];
 
@@ -208,8 +227,8 @@ export const SOURCE_DIRECTORY: SourceEntry[] = [
     categories: ['Medical'],
     formats: ['MCQ'],
     access: 'open_dataset',
-    estimatedVolume: '2,999 MCQs',
-    notes: 'Full MBBS / BDS / AFMC past papers (1990–2024) with answers & Bangla explanations.',
+    estimatedVolume: '995 MCQs',
+    notes: 'Genuine Bangladesh MBBS / BDS / AFMC past admission papers with Bangla explanations.',
     scrapeAction: {
       kind: 'dataset_bulk',
       targetUrl: OPEN_DATASET_SPECS[0].sampleUrl,
@@ -224,7 +243,7 @@ export const SOURCE_DIRECTORY: SourceEntry[] = [
     categories: ['SSC', 'HSC'],
     formats: ['MCQ'],
     access: 'open_dataset',
-    estimatedVolume: '13 Subject CSVs (~14,000+ MCQs)',
+    estimatedVolume: '4,603 MCQs (13 CSVs)',
     notes: 'Official SSC & HSC Physics, Chemistry, Math I/II, Biology I/II in Bangla & English.',
     scrapeAction: {
       kind: 'dataset_bulk',
@@ -234,34 +253,18 @@ export const SOURCE_DIRECTORY: SourceEntry[] = [
   },
   {
     id: 'src-bangla-mmlu',
-    name: 'Bangla-MMLU Benchmark (Hugging Face)',
+    name: 'Bangla-MMLU Science & Full Parquet (Hugging Face)',
     domain: 'huggingface.co',
     url: 'https://huggingface.co/datasets/hishab/bangla-mmlu',
     categories: ['SSC', 'HSC', 'DU', 'GST'],
     formats: ['MCQ'],
     access: 'open_dataset',
-    estimatedVolume: '87,869 MCQs',
-    notes: 'Largest open Bengali academic MCQ corpus (test: 14,750, validation: 72,944).',
+    estimatedVolume: '87,869 MCQs (~35k+ Science via Parquet)',
+    notes: 'Direct Parquet download (no rate limits) with Science-only filter or full 87,869 academic MCQ archive.',
     scrapeAction: {
       kind: 'dataset_bulk',
       targetUrl: OPEN_DATASET_SPECS[2].sampleUrl,
-      datasetPresetId: 'hf-bangla-mmlu',
-    },
-  },
-  {
-    id: 'src-hsc-bio-hf',
-    name: 'HSC Biology Bangla Q&A (Hugging Face)',
-    domain: 'huggingface.co',
-    url: 'https://huggingface.co/datasets/3amthoughts/hsc-biology-bangla-dataset',
-    categories: ['HSC', 'Medical'],
-    formats: ['Written'],
-    access: 'open_dataset',
-    estimatedVolume: '10,000 Q&A',
-    notes: 'Chapter-tagged HSC Biology short & analytical written questions with Bangla answers.',
-    scrapeAction: {
-      kind: 'dataset_bulk',
-      targetUrl: OPEN_DATASET_SPECS[3].sampleUrl,
-      datasetPresetId: 'hf-hsc-biology',
+      datasetPresetId: 'hf-bangla-mmlu-science',
     },
   },
 
@@ -341,12 +344,12 @@ export const SOURCE_DIRECTORY: SourceEntry[] = [
     categories: ['Medical'],
     formats: ['MCQ'],
     access: 'fast_html',
-    estimatedVolume: '3,724+ MCQs (?page=1..248)',
-    notes: 'Auto-paginates across ?page=1..N; extracts question, 4 options, exact answer key & tags.',
+    estimatedVolume: '15 free MCQs / track (25+ tracks)',
+    notes: 'Public ?page=1 per track across MAT, DAT, BUET, KUET, CUET, RUET, DU, RU, CU, SUST & GST (?page=2+ requires login).',
     scrapeAction: {
       kind: 'site_crawl',
       targetUrl: 'https://sattacademy.com/ques-bank/mat/mcq',
-      defaultPages: 20,
+      defaultPages: 1,
     },
   },
   {
@@ -357,12 +360,12 @@ export const SOURCE_DIRECTORY: SourceEntry[] = [
     categories: ['Medical'],
     formats: ['MCQ'],
     access: 'fast_html',
-    estimatedVolume: '1,200+ MCQs',
-    notes: 'BDS Dental admission archive with auto-pagination.',
+    estimatedVolume: '15 free MCQs (p1 public)',
+    notes: 'BDS Dental admission archive (?page=1 public; ?page=2+ login-gated).',
     scrapeAction: {
       kind: 'site_crawl',
       targetUrl: 'https://sattacademy.com/ques-bank/dat/mcq',
-      defaultPages: 15,
+      defaultPages: 1,
     },
   },
   {
@@ -373,12 +376,12 @@ export const SOURCE_DIRECTORY: SourceEntry[] = [
     categories: ['Engineering'],
     formats: ['MCQ'],
     access: 'fast_html',
-    estimatedVolume: '2,000+ MCQs',
-    notes: 'Also covers /ques-bank/engineering-cluster-admission-test/mcq.',
+    estimatedVolume: '15 free MCQs / uni track',
+    notes: 'Covers BUET, KUET, CUET, RUET & CKRUET public ?page=1 listings.',
     scrapeAction: {
       kind: 'site_crawl',
       targetUrl: 'https://sattacademy.com/ques-bank/buet/mcq',
-      defaultPages: 15,
+      defaultPages: 1,
     },
   },
   {
@@ -389,12 +392,12 @@ export const SOURCE_DIRECTORY: SourceEntry[] = [
     categories: ['DU'],
     formats: ['MCQ'],
     access: 'fast_html',
-    estimatedVolume: '3,000+ MCQs',
-    notes: 'Past DU Ka, Kha & Ga unit questions with unit/year tags.',
+    estimatedVolume: '15 free MCQs (p1 public)',
+    notes: 'DU admission questions (?page=1 public; ?page=2+ requires Satt Academy login).',
     scrapeAction: {
       kind: 'site_crawl',
       targetUrl: 'https://sattacademy.com/ques-bank/dhaka-university/mcq',
-      defaultPages: 20,
+      defaultPages: 1,
     },
   },
   {
@@ -405,12 +408,12 @@ export const SOURCE_DIRECTORY: SourceEntry[] = [
     categories: ['RU_CU'],
     formats: ['MCQ'],
     access: 'fast_html',
-    estimatedVolume: '2,500+ MCQs',
-    notes: 'Also /ques-bank/chittagong-university/mcq & Jahangirnagar University.',
+    estimatedVolume: '15 free MCQs / uni track',
+    notes: 'RU, CU & Jahangirnagar University public ?page=1 tracks.',
     scrapeAction: {
       kind: 'site_crawl',
       targetUrl: 'https://sattacademy.com/ques-bank/rajshahi-university/mcq',
-      defaultPages: 15,
+      defaultPages: 1,
     },
   },
   {
@@ -421,12 +424,12 @@ export const SOURCE_DIRECTORY: SourceEntry[] = [
     categories: ['Agri'],
     formats: ['MCQ'],
     access: 'fast_html',
-    estimatedVolume: '1,000+ MCQs',
-    notes: 'Combined 9-University Agri cluster + /bangladesh-agricultural-university/mcq.',
+    estimatedVolume: '15 free MCQs / uni track',
+    notes: 'Combined Agri cluster, BAU & SAU public ?page=1 tracks.',
     scrapeAction: {
       kind: 'site_crawl',
       targetUrl: 'https://sattacademy.com/ques-bank/agriculture-cluster-admission-test/mcq',
-      defaultPages: 15,
+      defaultPages: 1,
     },
   },
   {
@@ -437,50 +440,16 @@ export const SOURCE_DIRECTORY: SourceEntry[] = [
     categories: ['GST'],
     formats: ['MCQ'],
     access: 'fast_html',
-    estimatedVolume: '1,000+ MCQs',
-    notes: 'GST A, B & C unit admission questions with year & subject tags.',
+    estimatedVolume: '15 free MCQs / uni track',
+    notes: 'GST, SUST, JnU, MBSTU, NSTU, HSTU, PUST, JUST public ?page=1 tracks.',
     scrapeAction: {
       kind: 'site_crawl',
       targetUrl: 'https://sattacademy.com/ques-bank/gucch-biswbidzalygst/mcq',
-      defaultPages: 15,
+      defaultPages: 1,
     },
   },
 
-  // Obhyash.com (383 question-bank URLs in sitemap)
-  {
-    id: 'ob-hsc',
-    name: 'Obhyash — HSC Board Chapter Bank',
-    domain: 'obhyash.com',
-    url: 'https://obhyash.com/question-bank/hsc',
-    categories: ['HSC'],
-    formats: ['MCQ'],
-    access: 'sitemap_crawl',
-    estimatedVolume: '180+ Chapters (10-Year Boards)',
-    notes: 'Clean SSR cards with Dhaka/Rajshahi/Cumilla Board tags, answer keys & Bangla tips.',
-    scrapeAction: {
-      kind: 'site_crawl',
-      targetUrl: 'https://obhyash.com/question-bank/hsc',
-      defaultPages: 25,
-    },
-  },
-  {
-    id: 'ob-ssc',
-    name: 'Obhyash — SSC Board Chapter Bank',
-    domain: 'obhyash.com',
-    url: 'https://obhyash.com/question-bank/ssc',
-    categories: ['SSC'],
-    formats: ['MCQ'],
-    access: 'sitemap_crawl',
-    estimatedVolume: '180+ Chapters (10-Year Boards)',
-    notes: 'All SSC subjects & chapters extracted directly without AI overhead.',
-    scrapeAction: {
-      kind: 'site_crawl',
-      targetUrl: 'https://obhyash.com/question-bank/ssc',
-      defaultPages: 25,
-    },
-  },
-
-  // Proborton.org (All Engineering, Varsity, Medical & 9 Boards)
+  // Proborton.org (1,200+ BD Exam, Year & Science Chapter Pages via Sitemap)
   {
     id: 'pr-eng',
     name: 'Proborton — BUET / CKRUET / IUT / BUTEX',
@@ -488,29 +457,47 @@ export const SOURCE_DIRECTORY: SourceEntry[] = [
     url: 'https://proborton.org/question-bank/buet/2024',
     categories: ['Engineering'],
     formats: ['MCQ'],
-    access: 'fast_html',
-    estimatedVolume: '10–20 Free MCQs / Year Page',
-    notes: 'Covers /buet, /ckruet, /kuet, /ruet, /cuet, /iut, /butex, /mist (2018–2025).',
+    access: 'sitemap_crawl',
+    estimatedVolume: '1,200+ BD Pages in Sitemap',
+    notes: 'Full sitemap-question-bank.xml covering BUET, CKRUET, KUET, RUET, CUET, IUT, BUTEX & 9 HSC Boards.',
     scrapeAction: {
       kind: 'site_crawl',
       targetUrl: 'https://proborton.org/question-bank/buet/2024',
-      defaultPages: 10,
+      defaultPages: 15,
     },
   },
   {
     id: 'pr-med-du-gst',
-    name: 'Proborton — Medical / DU-A / Agri / GST',
+    name: 'Proborton — Medical / DU-A / Agri / GST / HSC Boards',
     domain: 'proborton.org',
     url: 'https://proborton.org/question-bank/du-a-unit',
-    categories: ['Medical', 'DU', 'Agri', 'GST'],
+    categories: ['Medical', 'DU', 'Agri', 'GST', 'HSC'],
     formats: ['MCQ'],
-    access: 'fast_html',
-    estimatedVolume: '10–20 Free MCQs / Exam Page',
-    notes: 'Includes /medical, /du-a-unit, /agri-cluster, /gst, /sust & all 9 HSC Boards.',
+    access: 'sitemap_crawl',
+    estimatedVolume: '1,200+ BD Pages in Sitemap',
+    notes: 'Covers /medical, /du-a-unit, /agri-cluster, /gst, /sust & all 9 HSC Boards by year & chapter.',
     scrapeAction: {
       kind: 'site_crawl',
       targetUrl: 'https://proborton.org/question-bank/du-a-unit',
-      defaultPages: 10,
+      defaultPages: 15,
+    },
+  },
+
+  // AdmissionTestBD (Medical 2016-2026 Papers & Study Chapters)
+  {
+    id: 'adm-med',
+    name: 'AdmissionTestBD — Medical 2016–2026 & Chapters',
+    domain: 'admissiontestbd.com',
+    url: 'https://admissiontestbd.com/bn/medical-admission/past-questions/2026',
+    categories: ['Medical'],
+    formats: ['MCQ'],
+    access: 'sitemap_crawl',
+    estimatedVolume: '1,450+ Medical MCQs (2016–2026)',
+    notes: 'Full MBBS 2016–2026 past papers (100 MCQs/year) + 70 chapter study pages with Physics, Chemistry, Biology, English & GK labels.',
+    scrapeAction: {
+      kind: 'site_crawl',
+      targetUrl: 'https://admissiontestbd.com/bn/medical-admission/past-questions/2026',
+      defaultPages: 25,
     },
   },
 
@@ -532,20 +519,39 @@ export const SOURCE_DIRECTORY: SourceEntry[] = [
     },
   },
 
-  // Login-Gated / Proprietary Reference
+  // Chorcha Public Sitemap + Educatum MCQ World
   {
-    id: 'ref-chorcha',
-    name: 'Chorcha (Dashboard & Question Bank)',
+    id: 'src-chorcha-public',
+    name: 'Chorcha — Public 410k+ Question Pages (/question/)',
     domain: 'chorcha.net',
-    url: 'https://chorcha.net/question-bank',
+    url: 'https://chorcha.net/sitemaps/sitemap/1.xml',
     categories: ['SSC', 'HSC', 'Medical', 'Engineering', 'DU', 'RU_CU', 'Agri', 'GST'],
-    formats: ['MCQ', 'CQ', 'Written'],
-    access: 'login_gated',
-    estimatedVolume: 'Auth Required',
-    notes: 'Requires authenticated session cookie; copy text or screenshot into Paste / Scan tab.',
+    formats: ['MCQ', 'CQ'],
+    access: 'sitemap_crawl',
+    estimatedVolume: '410,515+ Public Question URLs',
+    notes:
+      'Individual /question/... URLs render publicly with topic, exam/year tag & verified green (#017A47) answer key. Full /question-bank/{exam} packs remain Pro login-gated.',
     scrapeAction: {
-      kind: 'raw_ocr',
+      kind: 'site_crawl',
       targetUrl: 'https://chorcha.net/question-bank',
+      defaultPages: 50,
+    },
+  },
+  {
+    id: 'src-educatum',
+    name: 'Educatum School — MCQ World (Free Account)',
+    domain: 'educatumschool.com',
+    url: 'https://educatumschool.com/mcq-world',
+    categories: ['HSC'],
+    formats: ['MCQ'],
+    access: 'login_gated',
+    estimatedVolume: '75,738 HSC MCQs (9,616 Science + 51,908 Arts + 8,617 Commerce + 5,597 Common)',
+    notes:
+      'Subject & chapter directory (/mcq-world/group, /subject) is public; starting a chapter exam requires free mobile-OTP login (paste Session Cookie in Site Crawler or copy quiz text to Paste / OCR).',
+    scrapeAction: {
+      kind: 'site_crawl',
+      targetUrl: 'https://educatumschool.com/mcq-world',
+      defaultPages: 10,
     },
   },
   {

@@ -53,7 +53,7 @@ export function QuestionCard({
           <span aria-hidden="true">·</span>
           <span>{question.board}</span>
           <span aria-hidden="true">·</span>
-          <span className="font-mono tabular-nums">{question.year}</span>
+          <span className="font-mono tabular-nums">{question.year > 0 ? question.year : 'Corpus'}</span>
           <span aria-hidden="true">·</span>
           <span className="font-mono text-slate-700">{question.type}</span>
           {question.chapter && (

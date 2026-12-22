@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import {
   Check,
   CheckCircle2,
+  Copy,
   Database,
   Download,
   FileSpreadsheet,
@@ -37,11 +38,13 @@ import {
 } from '../types/question';
 import { QuestionCard } from './QuestionCard';
 import type { ScraperLaunchIntent } from './SourceDirectoryView';
+import { exportQuestionsDownload, type ExportFormat } from '../utils/exportClient';
 
 interface ScraperViewProps {
   initialCategory?: ExamCategory;
   launchIntent?: ScraperLaunchIntent | null;
   stats: QuestionStats | null;
+  questions?: QuestionItem[];
   onQuestionsSaved: () => Promise<void>;
   onViewRecords: () => void;
   onOpenSources: () => void;
@@ -67,57 +70,78 @@ const KNOWN_BD_SOURCES: Array<{
   {
     name: 'OurSchool BD (Full Sitemap)',
     url: 'https://ourschool.bd/explore',
-    scope: '789 SSC, HSC, BUET & Varsity pages',
+    scope: '765+ SSC, HSC, BUET & Varsity chapters (~19k MCQs)',
     category: 'HSC',
-    pages: 25,
+    pages: 35,
   },
   {
-    name: 'Obhyash (HSC Board Bank)',
-    url: 'https://obhyash.com/question-bank/hsc',
-    scope: '180+ HSC Board chapters + tips',
-    category: 'HSC',
-    pages: 25,
+    name: 'OurSchool BD (Varsity Ka)',
+    url: 'https://ourschool.bd/explore/Varsity%20Ka/Physics%202nd%20Paper/%E0%A6%85%E0%A6%A7%E0%A7%8D%E0%A6%AF%E0%A6%BE%E0%A7%9F-%E0%A7%A6%E0%A7%A8%E0%A6%83%20%E0%A6%B8%E0%A7%8D%E0%A6%A5%E0%A6%BF%E0%A6%B0%20%E0%A6%A4%E0%A7%9C%E0%A6%BF%E0%A7%8E',
+    scope: '496 Science Varsity Ka chapters',
+    category: 'DU',
+    pages: 35,
   },
   {
-    name: 'Obhyash (SSC Board Bank)',
-    url: 'https://obhyash.com/question-bank/ssc',
-    scope: '180+ SSC Board chapters + tips',
-    category: 'SSC',
+    name: 'LessonKits (HSC & SSC CQ)',
+    url: 'https://lessonkits.com/blog/class/hsc/',
+    scope: '216+ Science Creative CQ sets',
+    category: 'HSC',
     pages: 25,
   },
   {
     name: 'Satt Academy (Medical MAT)',
     url: 'https://sattacademy.com/ques-bank/mat/mcq',
-    scope: '3,724+ MBBS MCQs (?page=1..N)',
+    scope: 'Public ?page=1 (15 MCQs; p2+ login-gated)',
     category: 'Medical',
-    pages: 20,
+    pages: 1,
   },
   {
     name: 'Satt Academy (Dhaka Uni)',
     url: 'https://sattacademy.com/ques-bank/dhaka-university/mcq',
-    scope: 'DU past admission MCQs (?page=1..N)',
+    scope: 'Public ?page=1 (15 MCQs; p2+ login-gated)',
     category: 'DU',
-    pages: 20,
+    pages: 1,
   },
   {
     name: 'Satt Academy (BUET / Eng)',
     url: 'https://sattacademy.com/ques-bank/buet/mcq',
-    scope: 'BUET & Engineering cluster MCQs',
+    scope: 'Public ?page=1 across Engineering tracks',
     category: 'Engineering',
-    pages: 15,
+    pages: 1,
   },
   {
-    name: 'Satt Academy (RU / CU / GST)',
-    url: 'https://sattacademy.com/ques-bank/rajshahi-university/mcq',
-    scope: 'RU, CU & GST paginated archive',
-    category: 'RU_CU',
-    pages: 15,
+    name: 'AdmissionTestBD (Medical 2016–2026)',
+    url: 'https://admissiontestbd.com/bn/medical-admission/past-questions/2026',
+    scope: 'MBBS 2016–2026 (~1,450 subject-wise MCQs)',
+    category: 'Medical',
+    pages: 25,
+  },
+  {
+    name: 'Proborton (Dhaka Board 2024)',
+    url: 'https://proborton.org/question-bank/dhaka-board/2024',
+    scope: '1,200+ BD Board & Uni sitemap pages',
+    category: 'HSC',
+    pages: 30,
   },
   {
     name: 'Proborton (BUET 2024)',
     url: 'https://proborton.org/question-bank/buet/2024',
     scope: 'BUET / CKRUET / Medical / DU-A',
     category: 'Engineering',
+    pages: 60,
+  },
+  {
+    name: 'Chorcha (Public 410k Sitemap)',
+    url: 'https://chorcha.net/question-bank',
+    scope: 'Public /question/ SSR cards + verified green answers',
+    category: 'HSC',
+    pages: 50,
+  },
+  {
+    name: 'Educatum School (MCQ World)',
+    url: 'https://educatumschool.com/mcq-world',
+    scope: '75,738 HSC MCQs (Catalog public; chapter quiz free OTP login)',
+    category: 'HSC',
     pages: 10,
   },
 ];
@@ -126,23 +150,28 @@ export function ScraperView({
   initialCategory,
   launchIntent,
   stats,
+  questions,
   onQuestionsSaved,
   onViewRecords,
   onOpenSources,
 }: ScraperViewProps) {
   const [activeTab, setActiveTab] = useState<ScraperTab>('bulk_bd');
 
-  // Tab 1: 1-Click Mega Harvest (5,000 - 15,000+ organized unique questions)
+  // Tab 1: 1-Click Mega Harvest (5,000 - 30,000+ organized unique questions)
   const [selectedBatches, setSelectedBatches] = useState<BatchLevel[]>(['HSC', 'SSC']);
-  const [selectedDepts, setSelectedDepts] = useState<Department[]>([
-    'Science',
-    'Arts',
-    'Commerce',
-    'Common',
+  const [selectedDepts, setSelectedDepts] = useState<Department[]>(['Science']);
+  const [selectedCategories, setSelectedCategories] = useState<ExamCategory[]>([
+    'HSC',
+    'Medical',
+    'Engineering',
   ]);
   const [megaPreset, setMegaPreset] = useState<'standard_5k' | 'deep_10k' | 'max_15k'>(
     'standard_5k'
   );
+  const [includeBanglaMmluScience, setIncludeBanglaMmluScience] = useState(false);
+  const [chorchaCount, setChorchaCount] = useState<number>(300);
+  const [chorchaKeyword, setChorchaKeyword] = useState('');
+  const [chorchaScienceOnly, setChorchaScienceOnly] = useState(true);
   const [deduping, setDeduping] = useState(false);
   const streamAbortRef = useRef<AbortController | null>(null);
 
@@ -154,12 +183,23 @@ export function ScraperView({
   const [feedCategory, setFeedCategory] = useState<ExamCategory>('HSC');
   const [feedSubject, setFeedSubject] = useState('Physics (পদার্থবিজ্ঞান)');
 
-  // Tab 3: Multi-Page Site Crawler state
+  // Tab 3: Multi-Page Site Crawler state + Educatum Live Catalog
   const [siteUrl, setSiteUrl] = useState('https://ourschool.bd/explore');
   const [maxPages, setMaxPages] = useState<number>(20);
   const [siteHintLevel, setSiteHintLevel] = useState<ExamCategory | 'AUTO'>('AUTO');
   const [siteHintSubject, setSiteHintSubject] = useState('');
+  const [siteCookie, setSiteCookie] = useState('');
   const [singlePreviewMode, setSinglePreviewMode] = useState(false);
+  const [educatumLoading, setEducatumLoading] = useState(false);
+  const [educatumScope, setEducatumScope] = useState<'ALL' | 'বিজ্ঞান' | 'মানবিক' | 'ব্যবসায়' | 'আবশ্যিক'>('ALL');
+  const [copiedScript, setCopiedScript] = useState<'educatum' | 'chorcha' | null>(null);
+  const [educatumCatalog, setEducatumCatalog] = useState<{
+    groups: Array<{ id: number; name: string; subjects_count?: number; questions_count?: number }>;
+    subjects: Array<{ id: number; name: string; chapters_count?: number; questions_count?: number }>;
+    chapters: Array<{ id: number; name: string; count?: number }>;
+    activeGroupId?: number;
+    activeSubjectId?: number;
+  } | null>(null);
 
   // Tab 4: Multi-Source Deep Web Crawl state
   const [crawlCategory, setCrawlCategory] = useState<ExamCategory>(initialCategory || 'HSC');
@@ -231,6 +271,12 @@ export function ScraperView({
   const toggleDeptSelection = (d: Department) => {
     setSelectedDepts((prev) =>
       prev.includes(d) ? prev.filter((item) => item !== d) : [...prev, d]
+    );
+  };
+
+  const toggleCategorySelection = (cat: ExamCategory) => {
+    setSelectedCategories((prev) =>
+      prev.includes(cat) ? prev.filter((item) => item !== cat) : [...prev, cat]
     );
   };
 
@@ -333,7 +379,162 @@ export function ScraperView({
       targetPreset: megaPreset,
       batches: selectedBatches,
       departments: selectedDepts,
+      categories: selectedCategories.length > 0 ? selectedCategories : undefined,
+      includeBanglaMmluScience,
     });
+  };
+
+  const runChorchaHarvest = () => {
+    readSseEndpoint('/api/chorcha-harvest', {
+      targetCount: chorchaCount,
+      keyword: chorchaKeyword.trim() || undefined,
+      scienceOnly: chorchaScienceOnly,
+    });
+  };
+
+  const loadEducatumCatalog = async (groupId?: number, subjectId?: number) => {
+    setEducatumLoading(true);
+    setError(null);
+    try {
+      const qs = new URLSearchParams();
+      if (groupId) qs.set('groupId', String(groupId));
+      if (subjectId) qs.set('subjectId', String(subjectId));
+      const res = await fetch(`/api/educatum/catalog?${qs.toString()}`);
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to load Educatum catalog');
+      setEducatumCatalog({
+        groups: data.groups || [],
+        subjects: data.subjects || [],
+        chapters: data.chapters || [],
+        activeGroupId: data.activeGroup?.id ?? groupId ?? data.groups?.[0]?.id,
+        activeSubjectId: data.activeSubject?.id ?? subjectId ?? data.subjects?.[0]?.id,
+      });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to load Educatum catalog');
+    } finally {
+      setEducatumLoading(false);
+    }
+  };
+
+  const copyEducatumExporterScript = async () => {
+    const scopeLiteral = JSON.stringify(educatumScope);
+    const script = `(async()=>{const SCOPE=${scopeLiteral};const sleep=(ms)=>new Promise(r=>setTimeout(r,ms));const parsePage=(h)=>{const d=new DOMParser().parseFromString(h,"text/html");const e=d.querySelector("[data-page]");return e?JSON.parse(e.getAttribute("data-page")||"{}"):null};const xsrf=()=>{const m=document.cookie.match(/(?:^|;\\s*)XSRF-TOKEN=([^;]+)/);return m?decodeURIComponent(m[1]):""};const deptFor=(gName)=>{if(!gName)return"Common";if(gName.includes("বিজ্ঞান"))return"Science";if(gName.includes("মানবিক"))return"Arts";if(gName.includes("ব্যবসায়")||gName.includes("ব্যবসায়"))return"Commerce";return"Common"};const dlJson=(list,name)=>{if(!list.length)return;const b=new Blob([JSON.stringify(list,null,2)],{type:"application/json"});const a=document.createElement("a");a.href=URL.createObjectURL(b);a.download=name;a.click()};const saveFrom=(pd,chName,dept,map)=>{const qs=pd?.props?.questions||[];const sub=pd?.props?.exam?.subject?.name||pd?.props?.subject?.name||"";for(const q of qs){if(!q?.question||!q?.correct_answer)continue;map.set(sub+"|"+q.question,{level:"HSC",department:dept,subject:sub,chapter:chName||pd?.props?.chapter?.name||"Educatum MCQ World",board:"All Boards",year:2024,question:q.question,option_a:q.option_a,option_b:q.option_b,option_c:q.option_c,option_d:q.option_d,correct_answer:q.correct_answer,explanation:q.explanation||"",sourceUrl:"https://educatumschool.com/mcq-world",sourceTitle:"Educatum School MCQ World",verified:true})}return qs.length};const postJson=async(url,body)=>{for(let a=0;a<2;a++){const r=await fetch(url,{method:"POST",credentials:"include",headers:{"Content-Type":"application/json","X-XSRF-TOKEN":xsrf()},body:JSON.stringify(body)});if(r.status===429&&a===0){await sleep(3000);continue}return r}throw new Error("HTTP 429")};const finishExam=async(id,chName,dept,map)=>{await postJson("/mcq-world/"+id+"/submit",{answers:{}});const r=await fetch("/mcq-world/"+id+"/result",{credentials:"include"});return saveFrom(parsePage(await r.text()),chName,dept,map)};try{const idx=parsePage(await(await fetch("/mcq-world",{credentials:"include"})).text());if(!idx?.props?.auth?.user){alert("Age educatumschool.com e login kore nao!");return}if(idx.props.inProgress?.id){const activeMap=new Map();console.log("Saving active exam #"+idx.props.inProgress.id+"...");await finishExam(idx.props.inProgress.id,"Active Exam","Science",activeMap);dlJson(Array.from(activeMap.values()),"educatum-active-exam-"+activeMap.size+".json")}let gs=[...(idx.props.groups||[])];if(SCOPE!=="ALL"){gs=gs.filter(g=>(g.name||"").includes(SCOPE))}else{const order=["Science","Common","Commerce","Arts"];gs.sort((a,b)=>order.indexOf(deptFor(a.name))-order.indexOf(deptFor(b.name)))}for(const g of gs){const dept=deptFor(g.name);const gMap=new Map();console.log("=== Starting "+g.name+" ("+dept+") ===");try{const grp=parsePage(await(await fetch("/mcq-world/group/"+g.id,{credentials:"include"})).text());for(const sub of(grp?.props?.subjects||[])){const sd=parsePage(await(await fetch("/mcq-world/subject/"+sub.id,{credentials:"include"})).text());for(const ch of(sd?.props?.chapters||[])){const passes=ch.count>100?Math.min(5,Math.ceil(ch.count/55)):1;for(let p=0;p<passes;p++){try{const sr=await postJson("/mcq-world/start",{chapter_ids:[ch.id],total:Math.min(100,Math.max(5,ch.count||100)),duration:20,negative_mark:0});const m=sr.url.match(/\\/mcq-world\\/(\\d+)/);if(m)await finishExam(m[1],sub.name+" — "+ch.name,dept,gMap)}catch(err){console.warn("Retry/skip "+ch.name+":",err);await sleep(1200)}await sleep(250)}console.log("["+dept+" | "+sub.name+"] "+ch.name+" -> Group saved: "+gMap.size)}}}finally{const list=Array.from(gMap.values());dlJson(list,"educatum-"+dept.toLowerCase()+"-"+list.length+".json");console.log("DOWNLOADED "+dept+": "+list.length+" MCQs!")}}}catch(e){console.error("Educatum export error:",e)}})();`;
+    await navigator.clipboard.writeText(script);
+    setCopiedScript('educatum');
+    setStatusMsg(
+      `Educatum ${educatumScope === 'ALL' ? 'ALL-Sections (Science + Arts + Commerce + Common)' : educatumScope} script copied! Now go to educatumschool.com/mcq-world tab -> F12 -> Console -> Paste & Enter.`
+    );
+  };
+
+  const copyChorchaExporterScript = async () => {
+    const script = `(()=>{const clean=(el)=>{const c=el.cloneNode(true);c.querySelectorAll(".katex-mathml,script,style").forEach(n=>n.remove());return(c.innerText||c.textContent||"").replace(/\\u200B/g,"").replace(/\\s+/g," ").trim()};const title=(document.querySelector("h1,h2")?.innerText||document.title||"Chorcha Pro").trim();const out=[];const seen=new Set();const buttonsList=Array.from(document.querySelectorAll("div,section,article")).filter(box=>{const btns=box.querySelectorAll(":scope > button, :scope > div > button");return btns.length>=2&&btns.length<=5&&box.querySelectorAll(".qDybqa_card").length>=1});for(const box of buttonsList){const cards=Array.from(box.querySelectorAll(".qDybqa_card"));const qText=clean(cards[0]).replace(/^[০-৯\\d]+[.)।:\\-\\s]+/u,"").trim();if(!qText||qText.length<6||seen.has(qText))continue;const btns=Array.from(box.querySelectorAll("button"));const opts=[];let ansIdx=-1;btns.forEach((b,idx)=>{const cls=(b.className||"")+" "+(b.innerHTML||"");if(cls.includes("017A47")||cls.includes("emerald")||cls.includes("green"))ansIdx=idx;const oc=b.querySelector(".qDybqa_card");const ot=(oc?clean(oc):clean(b)).replace(/^[কখগঘA-D০-৯\\d][.)।:\\-\\s]*/u,"").trim();if(ot)opts.push(ot)});if(opts.length>=2&&ansIdx>=0){while(opts.length<4)opts.push("উপরের কোনোটিই নয়");seen.add(qText);const tag=box.querySelector(".tag,span[class*=tag-]")?.textContent?.trim()||"";out.push({level:"HSC",subject:"",chapter:title,board:tag||"Chorcha Pro",year:0,question:qText,options:opts.slice(0,4),correctOptionIndex:ansIdx,sourceUrl:location.href,sourceTitle:"Chorcha Pro Archive",verified:true})}}if(out.length){const blob=new Blob([JSON.stringify(out,null,2)],{type:"application/json"});const a=document.createElement("a");a.href=URL.createObjectURL(blob);a.download="chorcha-pro-"+out.length+".json";a.click();alert("Exported "+out.length+" Chorcha questions! Upload this file into BoardBank.")}else{alert("Open a Chorcha practice/archive/solution page with visible answers first, then run again.")}})();`;
+    await navigator.clipboard.writeText(script);
+    setCopiedScript('chorcha');
+    setStatusMsg(
+      'Chorcha Pro Page Exporter copied! Open any Chorcha Pro archive/solution page where questions & answers are visible, press F12 -> Console, paste & Enter.'
+    );
+  };
+
+  const uploadRawInChunks = async (
+    rawContent: string,
+    fileLabel: string,
+    defaultCategory: ExamCategory,
+    defaultSubject: string
+  ): Promise<{ savedCount: number; parsedCount: number; skippedCount: number }> => {
+    const trimmed = rawContent.trimStart();
+    if (trimmed.startsWith('[') || trimmed.startsWith('{')) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        const arr: unknown[] | null = Array.isArray(parsed)
+          ? parsed
+          : parsed && typeof parsed === 'object'
+            ? (parsed.questions ?? parsed.data ?? parsed.items ?? parsed.rows ?? null)
+            : null;
+        if (Array.isArray(arr) && arr.length > 0) {
+          const CHUNK = 2500;
+          const totalChunks = Math.ceil(arr.length / CHUNK);
+          let savedCount = 0;
+          let parsedCount = 0;
+          let skippedCount = 0;
+          for (let i = 0; i < arr.length; i += CHUNK) {
+            const chunkIdx = Math.floor(i / CHUNK) + 1;
+            const chunk = arr.slice(i, i + CHUNK);
+            setStatusMsg(
+              `Uploading ${fileLabel}: batch ${chunkIdx}/${totalChunks} (${savedCount} new saved so far)...`
+            );
+            const res = await fetch('/api/import-feed', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                records: chunk,
+                defaultCategory,
+                defaultSubject,
+              }),
+            });
+            const data = await res.json();
+            if (!res.ok) throw new Error(`${fileLabel} (batch ${chunkIdx}): ${data.error || 'Import failed'}`);
+            savedCount += data.savedCount ?? 0;
+            parsedCount += data.parsedCount ?? 0;
+            skippedCount += data.skippedCount ?? 0;
+          }
+          return { savedCount, parsedCount, skippedCount };
+        }
+      } catch (parseErr) {
+        if (parseErr instanceof Error && parseErr.message.includes('batch')) throw parseErr;
+        // Fall through to rawContent path for JSONL/CSV
+      }
+    }
+
+    const res = await fetch('/api/import-feed', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        rawContent,
+        defaultCategory,
+        defaultSubject,
+      }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(`${fileLabel}: ${data.error || 'Import failed'}`);
+    return {
+      savedCount: data.savedCount ?? 0,
+      parsedCount: data.parsedCount ?? 0,
+      skippedCount: data.skippedCount ?? 0,
+    };
+  };
+
+  const handleBrowserExportUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = e.target.files ? Array.from(e.target.files) : [];
+    e.target.value = '';
+    if (files.length === 0) return;
+    setBusy(true);
+    setError(null);
+    setStatusMsg(null);
+    let totalSaved = 0;
+    let totalParsed = 0;
+    let totalSkipped = 0;
+    try {
+      for (const file of files) {
+        const rawContent = await file.text();
+        const res = await uploadRawInChunks(
+          rawContent,
+          file.name,
+          'HSC',
+          'General Knowledge (সাধারণ জ্ঞান)'
+        );
+        totalSaved += res.savedCount;
+        totalParsed += res.parsedCount;
+        totalSkipped += res.skippedCount;
+      }
+      setStatusMsg(
+        `Imported ${files.length} file(s)! +${totalSaved} new verified questions added (${totalParsed} parsed, ${totalSkipped} duplicates skipped).`
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to import browser export JSON');
+    } finally {
+      if (totalSaved > 0) await onQuestionsSaved();
+      setBusy(false);
+    }
   };
 
   const runDedupeBank = async () => {
@@ -346,7 +547,7 @@ export function ScraperView({
       if (!res.ok) throw new Error(data.error || 'Deduplication failed');
       await onQuestionsSaved();
       setStatusMsg(
-        `Bank verified & organized: ${data.afterCount} unique questions (${data.removedDuplicates} duplicates purged, ${data.normalizedCount} rows standardized by Batch / Dept / Subject / Year).`
+        `Bank verified & organized: ${data.afterCount} clean questions (${data.removedLowQuality ?? 0} synthetic/invalid purged, ${data.removedDuplicates} duplicates removed, ${data.normalizedCount} rows standardized by Batch / Dept / Subject / Year).`
       );
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Deduplication failed');
@@ -380,6 +581,12 @@ export function ScraperView({
       return;
     }
 
+    const hintsPayload = {
+      level: siteHintLevel,
+      subject: siteHintSubject.trim() || 'AUTO',
+      sessionCookie: siteCookie.trim() || undefined,
+    };
+
     if (singlePreviewMode) {
       setBusy(true);
       setError(null);
@@ -390,10 +597,7 @@ export function ScraperView({
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             url: siteUrl.trim(),
-            hints: {
-              level: siteHintLevel,
-              subject: siteHintSubject.trim() || 'AUTO',
-            },
+            hints: hintsPayload,
           }),
         });
         const data = await res.json();
@@ -414,10 +618,7 @@ export function ScraperView({
     readSseEndpoint('/api/crawl-site', {
       startUrl: siteUrl.trim(),
       maxPages,
-      hints: {
-        level: siteHintLevel,
-        subject: siteHintSubject.trim() || 'AUTO',
-      },
+      hints: hintsPayload,
     });
   };
 
@@ -431,6 +632,21 @@ export function ScraperView({
     setStatusMsg(null);
 
     try {
+      if (!feedUrl.trim() && feedRaw.trim()) {
+        const data = await uploadRawInChunks(
+          feedRaw.trim(),
+          'Custom Dataset',
+          feedCategory,
+          feedSubject
+        );
+        await onQuestionsSaved();
+        setStatusMsg(
+          `Imported ${data.savedCount} new questions (${data.parsedCount} parsed, ${data.skippedCount} duplicates skipped).`
+        );
+        setFeedRaw('');
+        return;
+      }
+
       const res = await fetch('/api/import-feed', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -578,41 +794,37 @@ export function ScraperView({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <a
-            href="/api/export?format=xlsx"
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-lg transition-colors whitespace-nowrap"
-          >
-            <FileSpreadsheet className="w-3.5 h-3.5" />
-            <span>Excel (.xlsx)</span>
-          </a>
-          <a
-            href="/api/export?format=csv"
-            className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap"
-          >
-            <Download className="w-3.5 h-3.5" />
-            <span>CSV</span>
-          </a>
-          <a
-            href="/api/export?format=json"
-            className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap"
-          >
-            <Download className="w-3.5 h-3.5" />
-            <span>JSON</span>
-          </a>
-          <a
-            href="/api/export?format=sql"
-            className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap"
-          >
-            <Download className="w-3.5 h-3.5" />
-            <span>SQL</span>
-          </a>
-          <a
-            href="/api/export?format=ts"
-            className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap"
-          >
-            <Download className="w-3.5 h-3.5" />
-            <span>TS</span>
-          </a>
+          {(
+            [
+              { fmt: 'xlsx', label: 'Excel (.xlsx)', primary: true },
+              { fmt: 'csv', label: 'CSV' },
+              { fmt: 'json', label: 'JSON' },
+              { fmt: 'sql', label: 'SQL' },
+              { fmt: 'ts', label: 'TS' },
+            ] as Array<{ fmt: ExportFormat; label: string; primary?: boolean }>
+          ).map((item) => (
+            <button
+              key={item.fmt}
+              type="button"
+              onClick={() =>
+                void exportQuestionsDownload(item.fmt, {
+                  useServer: true,
+                }).catch((err) => setError(err instanceof Error ? err.message : 'Export failed'))
+              }
+              className={
+                item.primary
+                  ? 'inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-lg transition-colors whitespace-nowrap'
+                  : 'inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap'
+              }
+            >
+              {item.primary ? (
+                <FileSpreadsheet className="w-3.5 h-3.5" />
+              ) : (
+                <Download className="w-3.5 h-3.5" />
+              )}
+              <span>{item.label}</span>
+            </button>
+          ))}
         </div>
       </div>
 
@@ -624,8 +836,8 @@ export function ScraperView({
               High-Speed Multi-Source Scraper & Dataset Harvester
             </h1>
             <p className="text-sm text-slate-500 mt-0.5">
-              5x concurrent sitemaps, auto-pagination, and bulk Hugging Face / GitHub CSV loaders
-              organized straight into Excel & JSON.
+              8x concurrent sitemaps, auto-pagination, and verified Hugging Face / GitHub CSV loaders
+              with strict synthetic-slop filtering.
             </p>
           </div>
 
@@ -640,7 +852,7 @@ export function ScraperView({
               }`}
             >
               <Play className="w-3.5 h-3.5" />
-              <span>Mega Harvest (5k–15k+)</span>
+              <span>Mega Harvest (5k–30k+)</span>
             </button>
             <button
               type="button"
@@ -693,21 +905,102 @@ export function ScraperView({
           </div>
         </div>
 
+        {/* Always-Visible Logged-In Browser Sync Bar for Educatum (All Sections 75k+) & Chorcha Pro */}
+        <div className="p-4 rounded-xl bg-emerald-50/70 border border-emerald-200 space-y-3">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <h2 className="text-sm font-semibold text-emerald-950">
+                Educatum (75,738 Qs · All Sections) &amp; Chorcha Browser Exporter
+              </h2>
+              <p className="text-xs text-emerald-900 mt-0.5">
+                তোমার খোলা <span className="font-mono font-semibold">educatumschool.com/mcq-world</span> ট্যাবে{' '}
+                <span className="font-mono font-semibold">F12 → Console</span>-এ গিয়ে কোডটি Paste করে Enter দাও (প্রথমবার হলে আগে <span className="font-mono">allow pasting</span> লিখবে)। প্রতিটি সেকশন শেষ হওয়ার সাথে সাথেই <span className="font-mono">.json</span> ডাউনলোড হবে — তারপর ডানদিকের আপলোড বাটনে একসাথে দিয়ে দাও।
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2.5">
+            <select
+              value={educatumScope}
+              onChange={(e) =>
+                setEducatumScope(
+                  e.target.value as 'ALL' | 'বিজ্ঞান' | 'মানবিক' | 'ব্যবসায়' | 'আবশ্যিক'
+                )
+              }
+              className="px-3 py-2 text-xs font-medium bg-white border border-emerald-300 rounded-lg text-slate-800 focus:outline-none focus:border-emerald-700"
+            >
+              <option value="ALL">All 4 Sections (75,738 Qs)</option>
+              <option value="বিজ্ঞান">Science / বিজ্ঞান (9,616 Qs)</option>
+              <option value="আবশ্যিক">Compulsory / আবশ্যিক (5,597 Qs)</option>
+              <option value="ব্যবসায়">Commerce / ব্যবসায় শিক্ষা (8,617 Qs)</option>
+              <option value="মানবিক">Arts / মানবিক (51,908 Qs)</option>
+            </select>
+
+            <button
+              type="button"
+              onClick={copyEducatumExporterScript}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold bg-emerald-700 text-white rounded-lg hover:bg-emerald-800 transition-colors cursor-pointer"
+            >
+              {copiedScript === 'educatum' ? (
+                <Check className="w-3.5 h-3.5" />
+              ) : (
+                <Copy className="w-3.5 h-3.5" />
+              )}
+              <span>
+                {copiedScript === 'educatum'
+                  ? 'Copied Educatum Script!'
+                  : '1. Copy Educatum Auto-Exporter'}
+              </span>
+            </button>
+
+            <label className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold bg-white text-emerald-950 border border-emerald-300 rounded-lg hover:bg-emerald-100/60 cursor-pointer transition-colors">
+              <Upload className="w-3.5 h-3.5" />
+              <span>{busy ? 'Importing...' : '2. Upload Exported .json File(s)'}</span>
+              <input
+                type="file"
+                accept=".json"
+                multiple
+                disabled={busy}
+                onChange={handleBrowserExportUpload}
+                className="hidden"
+              />
+            </label>
+
+            <button
+              type="button"
+              onClick={copyChorchaExporterScript}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold bg-slate-900 text-white rounded-lg hover:bg-slate-800 transition-colors cursor-pointer"
+            >
+              {copiedScript === 'chorcha' ? (
+                <Check className="w-3.5 h-3.5" />
+              ) : (
+                <Copy className="w-3.5 h-3.5" />
+              )}
+              <span>
+                {copiedScript === 'chorcha'
+                  ? 'Copied Chorcha Script!'
+                  : 'Copy Chorcha Pro Page Exporter'}
+              </span>
+            </button>
+          </div>
+        </div>
+
         {/* TAB 1: Single 1-Click Mega Harvest (5,000 - 15,000+ Unique Questions) */}
         {activeTab === 'bulk_bd' && (
           <div className="space-y-5">
             <p className="text-sm text-slate-600">
-              Collects <span className="font-semibold text-slate-900">5,000 to 15,000+</span>{' '}
-              unique real questions in one run across{' '}
+              Collects <span className="font-semibold text-slate-900">5,000 to 30,000+</span>{' '}
+              verified real BD exam questions (defaulting to{' '}
+              <span className="font-semibold text-emerald-700">Science</span> first; Arts & Commerce
+              ready anytime) across{' '}
               <span className="font-mono text-xs text-slate-800">BEnQA</span>,{' '}
-              <span className="font-mono text-xs text-slate-800">BanglaMedQA</span>,{' '}
-              <span className="font-mono text-xs text-slate-800">Obhyash</span>,{' '}
+              <span className="font-mono text-xs text-slate-800">BanglaMedQA (BD MBBS/BDS)</span>,{' '}
               <span className="font-mono text-xs text-slate-800">OurSchool</span>,{' '}
               <span className="font-mono text-xs text-slate-800">LessonKits</span>,{' '}
               <span className="font-mono text-xs text-slate-800">Satt Academy</span> &{' '}
               <span className="font-mono text-xs text-slate-800">Proborton</span> — auto-sorted by{' '}
               <span className="font-semibold text-slate-800">Batch → Dept → Subject → Year (20xx)</span>{' '}
-              with strict duplicate blocking.
+              with strict duplicate & quality filtering.
             </p>
 
             {/* Batch & Department Selectors */}
@@ -795,6 +1088,73 @@ export function ScraperView({
               </div>
             </div>
 
+            {/* 3. Target Exam Track Focus */}
+            <div className="space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="text-xs font-semibold text-slate-700">
+                  3. Focus Exam Tracks (Leave empty for all tracks)
+                </div>
+                <div className="flex items-center gap-2 text-xs">
+                  <button
+                    type="button"
+                    disabled={streaming}
+                    onClick={() => setSelectedCategories(['Engineering', 'Medical', 'HSC'])}
+                    className="text-emerald-700 hover:text-emerald-800 font-semibold"
+                  >
+                    BUET + Medical + HSC
+                  </button>
+                  <span aria-hidden="true" className="text-slate-300">
+                    ·
+                  </span>
+                  <button
+                    type="button"
+                    disabled={streaming}
+                    onClick={() => setSelectedCategories(EXAM_CATEGORIES.map((c) => c.id))}
+                    className="text-slate-600 hover:text-slate-900 font-medium"
+                  >
+                    Select All
+                  </button>
+                </div>
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-2">
+                {EXAM_CATEGORIES.map((cat) => {
+                  const checked = selectedCategories.includes(cat.id);
+                  const count = stats?.byCategory?.[cat.id] ?? 0;
+                  return (
+                    <button
+                      key={cat.id}
+                      type="button"
+                      disabled={streaming}
+                      onClick={() => toggleCategorySelection(cat.id)}
+                      className={`text-left px-2.5 py-2 rounded-lg border transition-colors flex items-center justify-between gap-1.5 ${
+                        checked
+                          ? 'border-emerald-600 bg-emerald-50/40'
+                          : 'border-slate-200 bg-white hover:bg-slate-50'
+                      }`}
+                    >
+                      <div className="min-w-0">
+                        <div className="text-xs font-semibold text-slate-900 truncate">
+                          {cat.shortLabel}
+                        </div>
+                        <div className="text-[11px] font-mono tabular-nums text-emerald-700">
+                          {count}
+                        </div>
+                      </div>
+                      <div
+                        className={`w-3.5 h-3.5 rounded border flex items-center justify-center shrink-0 ${
+                          checked
+                            ? 'bg-emerald-700 border-emerald-700 text-white'
+                            : 'border-slate-300 bg-white'
+                        }`}
+                      >
+                        {checked && <Check className="w-2.5 h-2.5" />}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
             {/* Scale Target + Action Buttons */}
             <div className="flex flex-wrap items-center justify-between gap-4 pt-3 border-t border-slate-100">
               <div className="flex flex-wrap items-center gap-3">
@@ -807,10 +1167,21 @@ export function ScraperView({
                   }
                   className="px-3 py-2 text-xs font-mono bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-emerald-600"
                 >
-                  <option value="standard_5k">Standard · 5,000+ New Questions</option>
-                  <option value="deep_10k">Deep · 10,000+ New Questions</option>
-                  <option value="max_15k">Max Full Bank · 15,000+ New Questions</option>
+                  <option value="standard_5k">Standard · Unvisited Portal Batch + Pagination</option>
+                  <option value="deep_10k">Deep · 15,000+ Full Chapters + Proborton 600</option>
+                  <option value="max_15k">Max Full Archive · All Remaining Portals + 1.2k /question/</option>
                 </select>
+
+                <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={includeBanglaMmluScience}
+                    disabled={streaming}
+                    onChange={(e) => setIncludeBanglaMmluScience(e.target.checked)}
+                    className="rounded border-slate-300 text-emerald-700 focus:ring-emerald-600"
+                  />
+                  <span>+ Include Bangla-MMLU Science Parquet (~35k+ MCQs, 4s)</span>
+                </label>
               </div>
 
               <div className="flex flex-wrap items-center gap-2.5">
@@ -857,6 +1228,72 @@ export function ScraperView({
                       ? 'Mega Harvest Running...'
                       : 'Run 1-Click Mega Harvest'}
                   </span>
+                </button>
+              </div>
+            </div>
+
+            {/* Dedicated Chorcha 460k+ Public Sitemap Harvester */}
+            <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-sm font-semibold text-slate-900">
+                    Chorcha Public Sitemap Harvester (460,000+ /question/ URLs)
+                  </h2>
+                  <p className="text-xs text-slate-600">
+                    Directly scrapes all 9 public Chorcha sitemaps with verified green (#017A47)
+                    answer keys, chapter topics, and exam/year badges (3x paced concurrency,
+                    anti-429).
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <select
+                    value={chorchaCount}
+                    disabled={streaming}
+                    onChange={(e) => setChorchaCount(Number(e.target.value))}
+                    className="px-3 py-1.5 text-xs font-mono bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-emerald-600"
+                  >
+                    <option value={300}>300 Chorcha URLs (~90s)</option>
+                    <option value={1000}>1,000 Chorcha URLs (~5m)</option>
+                    <option value={2500}>2,500 Chorcha URLs (~12m)</option>
+                    <option value={5000}>5,000 Chorcha URLs (Max batch)</option>
+                  </select>
+
+                  <input
+                    type="text"
+                    value={chorchaKeyword}
+                    disabled={streaming}
+                    onChange={(e) => setChorchaKeyword(e.target.value)}
+                    placeholder="Topic/Keyword (optional, e.g. ভেক্টর, জৈব)"
+                    className="px-3 py-1.5 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-emerald-600 w-56"
+                  />
+
+                  <label className="inline-flex items-center gap-1.5 text-xs text-slate-700 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={chorchaScienceOnly}
+                      disabled={streaming}
+                      onChange={(e) => setChorchaScienceOnly(e.target.checked)}
+                      className="rounded border-slate-300 text-emerald-700 focus:ring-emerald-600"
+                    />
+                    <span>Science & ICT Only</span>
+                  </label>
+                </div>
+
+                <button
+                  type="button"
+                  disabled={streaming}
+                  onClick={runChorchaHarvest}
+                  className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg disabled:opacity-60 transition-colors whitespace-nowrap"
+                >
+                  {streaming ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Play className="w-3.5 h-3.5" />
+                  )}
+                  <span>Harvest Chorcha Public MCQs</span>
                 </button>
               </div>
             </div>
@@ -910,7 +1347,12 @@ export function ScraperView({
 
               <div className="flex flex-wrap items-center justify-between gap-4 pt-2 border-t border-slate-200/80">
                 <div className="flex items-center gap-3">
-                  {activeSpec?.type === 'hf_paginated' ? (
+                  {activeSpec?.type === 'hf_parquet' ? (
+                    <span className="text-xs text-slate-600">
+                      Streams all 3 Hugging Face Parquet splits (~14 MB) in ~4 seconds with zero API
+                      rate limits.
+                    </span>
+                  ) : activeSpec?.type === 'hf_paginated' ? (
                     <>
                       <label className="text-xs font-medium text-slate-600">
                         Rows to Fetch (100/batch):
@@ -933,7 +1375,7 @@ export function ScraperView({
                     </span>
                   ) : (
                     <span className="text-xs text-slate-600">
-                      Imports all 13 SSC & HSC Science CSV files (12,086 MCQs) automatically.
+                      Imports all 13 SSC & HSC Science CSV files (4,603 verified MCQs) automatically.
                     </span>
                   )}
                 </div>
@@ -1117,47 +1559,142 @@ export function ScraperView({
               </div>
             </div>
 
-            <div className="flex flex-wrap items-center justify-between gap-4 pt-2 border-t border-slate-100">
-              <div className="flex items-center gap-4">
-                <label className="flex items-center gap-2 text-xs text-slate-600 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={singlePreviewMode}
-                    onChange={(e) => setSinglePreviewMode(e.target.checked)}
-                    className="w-4 h-4 accent-emerald-700 rounded"
-                  />
-                  <span>Single page preview before saving</span>
-                </label>
+            <div className="space-y-3 pt-2 border-t border-slate-100">
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
                 <input
                   type="text"
                   value={siteHintSubject}
                   onChange={(e) => setSiteHintSubject(e.target.value)}
                   placeholder="Subject hint (optional)"
-                  className="px-2.5 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-emerald-600"
+                  className="px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-emerald-600"
+                />
+                <input
+                  type="password"
+                  value={siteCookie}
+                  onChange={(e) => setSiteCookie(e.target.value)}
+                  placeholder="Optional Session Cookie (for Educatum free OTP login / gated chapters)"
+                  className="px-3 py-2 text-xs font-mono bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-emerald-600"
                 />
               </div>
 
-              <button
-                type="button"
-                disabled={streaming || busy}
-                onClick={runSiteCrawl}
-                className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-medium text-white bg-emerald-700 rounded-lg hover:bg-emerald-800 disabled:opacity-60 transition-colors whitespace-nowrap"
-              >
-                {streaming || busy ? (
-                  <Loader2 className="w-4 h-4 animate-spin" />
-                ) : (
-                  <Globe className="w-4 h-4" />
-                )}
-                <span>
-                  {singlePreviewMode
-                    ? busy
-                      ? 'Scraping URL...'
-                      : 'Scrape Single Page'
-                    : streaming
-                      ? 'Crawling with 5x Workers...'
-                      : `Crawl & Auto-Save (${maxPages} Pages)`}
-                </span>
-              </button>
+              <div className="flex flex-wrap items-center justify-between gap-4">
+                <div className="flex flex-wrap items-center gap-4">
+                  <label className="flex items-center gap-2 text-xs text-slate-600 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={singlePreviewMode}
+                      onChange={(e) => setSinglePreviewMode(e.target.checked)}
+                      className="w-4 h-4 accent-emerald-700 rounded"
+                    />
+                    <span>Single page preview before saving</span>
+                  </label>
+
+                  <button
+                    type="button"
+                    disabled={educatumLoading}
+                    onClick={() => loadEducatumCatalog()}
+                    className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-700 hover:text-emerald-800"
+                  >
+                    {educatumLoading ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Database className="w-3.5 h-3.5" />
+                    )}
+                    <span>Load Educatum 75k Catalog</span>
+                  </button>
+                </div>
+
+                <button
+                  type="button"
+                  disabled={streaming || busy}
+                  onClick={runSiteCrawl}
+                  className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-medium text-white bg-emerald-700 rounded-lg hover:bg-emerald-800 disabled:opacity-60 transition-colors whitespace-nowrap"
+                >
+                  {streaming || busy ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Globe className="w-4 h-4" />
+                  )}
+                  <span>
+                    {singlePreviewMode
+                      ? busy
+                        ? 'Scraping URL...'
+                        : 'Scrape Single Page'
+                      : streaming
+                        ? 'Crawling...'
+                        : `Crawl & Auto-Save (${maxPages} Pages)`}
+                  </span>
+                </button>
+              </div>
+
+              {educatumCatalog && (
+                <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="text-xs font-semibold text-slate-900">
+                      Educatum MCQ World Live Directory (Click Group → Subject → Chapter)
+                    </div>
+                    <span className="text-[11px] text-slate-500">
+                      Use the 1-Click Educatum Auto-Exporter above to pull all chapters cleanly!
+                    </span>
+                  </div>
+
+                  <div className="flex flex-wrap gap-1.5">
+                    {educatumCatalog.groups.map((g) => (
+                      <button
+                        key={g.id}
+                        type="button"
+                        onClick={() => loadEducatumCatalog(g.id)}
+                        className={`px-2.5 py-1 text-xs rounded-md border ${
+                          educatumCatalog.activeGroupId === g.id
+                            ? 'bg-emerald-700 text-white border-emerald-700'
+                            : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-100'
+                        }`}
+                      >
+                        {g.name} ({g.questions_count ?? 0})
+                      </button>
+                    ))}
+                  </div>
+
+                  {educatumCatalog.subjects.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto">
+                      {educatumCatalog.subjects.map((sub) => (
+                        <button
+                          key={sub.id}
+                          type="button"
+                          onClick={() =>
+                            loadEducatumCatalog(educatumCatalog.activeGroupId, sub.id)
+                          }
+                          className={`px-2 py-1 text-[11px] rounded border ${
+                            educatumCatalog.activeSubjectId === sub.id
+                              ? 'bg-slate-900 text-white border-slate-900'
+                              : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-100'
+                          }`}
+                        >
+                          {sub.name} ({sub.questions_count ?? 0})
+                        </button>
+                      ))}
+                    </div>
+                  )}
+
+                  {educatumCatalog.chapters.length > 0 && (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-1.5 max-h-40 overflow-y-auto">
+                      {educatumCatalog.chapters.map((ch) => (
+                        <button
+                          key={ch.id}
+                          type="button"
+                          onClick={() => {
+                            setSiteUrl(`https://educatumschool.com/mcq-world/chapter/${ch.id}`);
+                            setSinglePreviewMode(true);
+                          }}
+                          className="text-left px-2.5 py-1.5 text-[11px] bg-white border border-slate-200 rounded hover:border-emerald-600 truncate"
+                        >
+                          {ch.name} ({ch.count ?? 0})
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           </div>
         )}

@@ -151,6 +151,7 @@ export interface ScrapeHints {
   board?: string;
   year?: number;
   type?: QuestionType | 'BOTH';
+  sessionCookie?: string;
 }
 
 type DraftQuestion = Omit<QuestionItem, 'id' | 'createdAt'>;
@@ -507,14 +508,26 @@ function extractOurSchoolCards(html: string, urlStr: string, hints: ScrapeHints)
       if (b) badges.push(b);
     });
 
-    const yearBadge = badges.find((b) => /^(19|20)\d{2}$/.test(b));
-    const boardBadge = badges.find((b) => !/^(19|20)\d{2}$/.test(b));
+    const asciiBadges = badges.map((b) => toAsciiDigits(b));
+    let year = hints.year || 2024;
+    let boardBadge = '';
+    for (let i = 0; i < badges.length; i++) {
+      const ab = asciiBadges[i];
+      const m4 = ab.match(/\b(199\d|20[0-2]\d)\b/);
+      if (m4) {
+        year = Number(m4[1]);
+        continue;
+      }
+      const m2 = ab.match(/['’](\d{2})(?:[-–]\d{2})?/);
+      if (m2) {
+        year = 2000 + Number(m2[1]);
+      }
+      if (!boardBadge) boardBadge = badges[i];
+    }
     const mappedBoard =
       (boardBadge && OURSCHOOL_BOARD_MAP[boardBadge]) ||
       boardBadge ||
       (hints.board && hints.board !== 'AUTO' ? hints.board : 'All Boards');
-
-    const year = yearBadge ? Number(yearBadge) : hints.year || 2024;
 
     const answerLine = $card.find('details div p').first().text().replace(/\s+/g, ' ').trim();
     const letterMatch = answerLine.match(/\(([A-D])\)/i);
@@ -550,6 +563,42 @@ function extractOurSchoolCards(html: string, urlStr: string, hints: ScrapeHints)
   });
 
   return items;
+}
+
+export function discoverOurSchoolPaginationUrls(html: string, urlStr: string): string[] {
+  try {
+    const base = new URL(urlStr);
+    // Only discover child pages when on base page 1 (no ?page= or ?page=1)
+    const curPage = base.searchParams.get('page');
+    if (curPage && curPage !== '1') return [];
+
+    const $ = cheerio.load(html);
+    let maxPage = 1;
+    $('a[href*="page="]').each((_, el) => {
+      const href = $(el).attr('href');
+      if (!href) return;
+      try {
+        const resolved = new URL(href, base.toString());
+        if (resolved.pathname !== base.pathname) return;
+        const p = Number(resolved.searchParams.get('page'));
+        if (Number.isInteger(p) && p > maxPage && p <= 30) {
+          maxPage = p;
+        }
+      } catch {
+        // ignore invalid href
+      }
+    });
+
+    if (maxPage <= 1) return [];
+    const baseClean = `${base.origin}${base.pathname}`;
+    const urls: string[] = [];
+    for (let p = 2; p <= maxPage; p++) {
+      urls.push(`${baseClean}?page=${p}`);
+    }
+    return urls;
+  } catch {
+    return [];
+  }
 }
 
 const BANGLA_DIGITS: Record<string, string> = {
@@ -695,9 +744,197 @@ function extractObhyashCards(html: string, urlStr: string, hints: ScrapeHints): 
   return items;
 }
 
+function extractAdmissionTestBdCards(
+  html: string,
+  urlStr: string,
+  hints: ScrapeHints
+): DraftQuestion[] {
+  const $ = cheerio.load(html);
+  const items: DraftQuestion[] = [];
+
+  const parsedUrl = new URL(urlStr);
+  const segs = parsedUrl.pathname.split('/').filter(Boolean);
+  const pastYearSeg = segs.find((s) => /^(201\d|202\d)$/.test(s));
+  const defaultYear = pastYearSeg ? Number(pastYearSeg) : hints.year || 2025;
+
+  const studyIdx = segs.indexOf('study');
+  const urlSubjectSeg = studyIdx >= 0 && segs[studyIdx + 1] ? segs[studyIdx + 1] : '';
+  const urlChapterSeg = studyIdx >= 0 && segs[studyIdx + 2] ? segs[studyIdx + 2] : '';
+  const pageH1 = $('h1').first().text().replace(/\s+/g, ' ').trim();
+
+  // Mode 1: Past Questions pages (/bn/medical-admission/past-questions/2016..2026) — ~100 MCQs/page
+  $('li').each((_, liEl) => {
+    const $li = $(liEl);
+    const $h3 = $li.find('> h3').first();
+    const $ol = $li.find('> ol').first();
+    if ($h3.length === 0 || $ol.length === 0) return;
+
+    const spanQ = $h3.find('span').first().text().replace(/\s+/g, ' ').trim();
+    const qText = (
+      spanQ ||
+      $h3
+        .text()
+        .replace(/^[০-৯\d]+[.)।:\-\s]+/u, '')
+        .replace(/\s+/g, ' ')
+        .trim()
+    ).trim();
+    if (!qText || qText.length < 4) return;
+
+    const options: string[] = [];
+    let correctIdx = -1;
+    $ol.children('li').each((idx, optEl) => {
+      const $opt = $(optEl);
+      const rawOptText = $opt.text().replace(/\s+/g, ' ').trim();
+      const spanOpt = $opt.find('span').first().text().replace(/\s+/g, ' ').trim();
+      const cleaned = (
+        spanOpt ||
+        rawOptText
+          .replace(/^[A-Dকখগঘ][.)।:\-\s]+/i, '')
+          .replace(/✓/g, '')
+          .trim()
+      ).trim();
+      if (cleaned) options.push(cleaned);
+      if (
+        correctIdx === -1 &&
+        (rawOptText.includes('✓') || ($opt.attr('style') ?? '').includes('#10b981'))
+      ) {
+        correctIdx = idx;
+      }
+    });
+
+    if (options.length < 2) return;
+    while (options.length < 4) options.push('উপরের কোনোটিই নয়');
+
+    const solP = $li
+      .find('p')
+      .filter((__, pEl) => $(pEl).text().includes('সঠিক উত্তর'))
+      .first();
+    const solText = solP.text().replace(/\s+/g, ' ').trim();
+    if (correctIdx < 0 || correctIdx > 3) {
+      const ansM = solText.match(/সঠিক উত্তর\s*:\s*([A-Dকখগঘ])/i);
+      if (ansM) {
+        const ch = ansM[1].toUpperCase();
+        correctIdx =
+          ch === 'B' || ch === 'খ'
+            ? 1
+            : ch === 'C' || ch === 'গ'
+              ? 2
+              : ch === 'D' || ch === 'ঘ'
+                ? 3
+                : 0;
+      } else {
+        correctIdx = 0;
+      }
+    }
+
+    const explanation = solP.find('span').last().text().replace(/\s+/g, ' ').trim() || undefined;
+    const $chapLink = $li.find('a[href*="/study/"]').first();
+    const chapHref = $chapLink.attr('href') ?? '';
+    const chapSegs = chapHref.split('/').filter(Boolean);
+    const chapStudyIdx = chapSegs.indexOf('study');
+    const cardSubjectSeg = chapStudyIdx >= 0 ? chapSegs[chapStudyIdx + 1] || '' : '';
+    const chapter =
+      $chapLink.text().replace(/\s+/g, ' ').trim() ||
+      (urlChapterSeg ? urlChapterSeg.replace(/-/g, ' ') : `MBBS ${defaultYear}`);
+
+    const cardYearM = toAsciiDigits($li.text()).match(/\b(20[0-2]\d)\b/);
+    const year = pastYearSeg
+      ? Number(pastYearSeg)
+      : cardYearM
+        ? Number(cardYearM[1])
+        : defaultYear;
+
+    items.push({
+      level: 'Medical',
+      type: 'MCQ',
+      subject:
+        hints.subject && hints.subject !== 'AUTO'
+          ? hints.subject
+          : cardSubjectSeg || urlSubjectSeg || 'Biology & Medical Science',
+      chapter,
+      board: hints.board && hints.board !== 'AUTO' ? hints.board : 'MBBS National Admission',
+      year,
+      questionText: qText,
+      options: options.slice(0, 4),
+      correctOptionIndex: correctIdx,
+      explanation,
+      sourceType: 'url_scrape',
+      sourceUrl: urlStr,
+      sourceTitle: 'AdmissionTestBD Medical Archive',
+      verified: true,
+    });
+  });
+
+  // Mode 2: Study Chapter pages (/bn/medical-admission/study/<subject>/<chapter>)
+  if (items.length === 0 && urlSubjectSeg) {
+    $('ol li').each((_, liEl) => {
+      const $li = $(liEl);
+      const qText = $li.children('strong').first().text().replace(/\s+/g, ' ').trim();
+      const rawText = $li.text().replace(/\s+/g, ' ').trim();
+      if (!qText || qText.length < 5 || !rawText.includes('উত্তর')) return;
+
+      const optLine = $li.find('div').first().text().replace(/\s+/g, ' ').trim();
+      const optMatches = [...optLine.matchAll(/(?:^|\s)[কখগঘA-D]\.\s*([\s\S]*?)(?=(?:\s+[কখগঘA-D]\.)|$)/g)];
+      const options = optMatches.map((m) => m[1].trim()).filter(Boolean);
+      if (options.length < 2) return;
+      while (options.length < 4) options.push('উপরের কোনোটিই নয়');
+
+      const ansM = rawText.match(/উত্তর\s*:\s*([কখগঘA-D])/i);
+      let correctIdx = 0;
+      if (ansM) {
+        const ch = ansM[1].toUpperCase();
+        correctIdx =
+          ch === 'খ' || ch === 'B'
+            ? 1
+            : ch === 'গ' || ch === 'C'
+              ? 2
+              : ch === 'ঘ' || ch === 'D'
+                ? 3
+                : 0;
+      }
+
+      const mutedYear = toAsciiDigits($li.find('span').first().text());
+      const yMatch = mutedYear.match(/\b(199\d|20[0-2]\d)\b/);
+      const year = yMatch ? Number(yMatch[1]) : defaultYear;
+
+      items.push({
+        level: 'Medical',
+        type: 'MCQ',
+        subject: hints.subject && hints.subject !== 'AUTO' ? hints.subject : urlSubjectSeg,
+        chapter: pageH1 || urlChapterSeg.replace(/-/g, ' ') || 'Medical Chapter Archive',
+        board: 'MBBS National Admission',
+        year,
+        questionText: qText,
+        options: options.slice(0, 4),
+        correctOptionIndex: correctIdx,
+        sourceType: 'url_scrape',
+        sourceUrl: urlStr,
+        sourceTitle: 'AdmissionTestBD Study Archive',
+        verified: true,
+      });
+    });
+  }
+
+  return items;
+}
+
 function extractProbortonCards(html: string, urlStr: string, hints: ScrapeHints): DraftQuestion[] {
   const $ = cheerio.load(html);
   const items: DraftQuestion[] = [];
+
+  let urlYear = 0;
+  let urlSubjectSeg = '';
+  try {
+    const segs = new URL(urlStr).pathname.split('/').filter(Boolean);
+    for (const seg of segs) {
+      if (/^(199\d|20[0-2]\d)$/.test(seg)) urlYear = Number(seg);
+    }
+    if (segs[0] === 'question-bank' && segs[2] && !/^\d{4}$/.test(segs[2])) {
+      urlSubjectSeg = segs[2];
+    }
+  } catch {
+    // ignore URL parse error
+  }
 
   $('.pyqb-question-card').each((_, cardEl) => {
     const $card = $(cardEl);
@@ -706,6 +943,7 @@ function extractProbortonCards(html: string, urlStr: string, hints: ScrapeHints)
       .first()
       .text()
       .replace(/^\d+\.\s*/, '')
+      .replace(/\s*\(Written Question,\s*Options Generated\)\s*$/i, '')
       .replace(/\s+/g, ' ')
       .trim();
     if (!qText || qText.length < 4) return;
@@ -725,9 +963,19 @@ function extractProbortonCards(html: string, urlStr: string, hints: ScrapeHints)
       if (b) badges.push(b);
     });
 
-    const metaCombined = badges.join(' ');
-    const yearMatch = metaCombined.match(/\b(19\d\d|20\d\d)\b/);
-    const year = yearMatch ? Number(yearMatch[1]) : hints.year || 2024;
+    const badgeStr = badges.join(' ');
+    if (/\b(iit[\s-]*jee|jee[\s-]*(?:main|advanced)|wbjee|bitsat|neet|aiims)\b/i.test(badgeStr)) {
+      return;
+    }
+
+    const metaCombined = toAsciiDigits(badges.join(' '));
+    const yearMatch = metaCombined.match(/\b(199\d|20[0-2]\d)\b/);
+    const shortMatch = metaCombined.match(/['’](\d{2})(?:[-–]\d{2})?/);
+    const year = yearMatch
+      ? Number(yearMatch[1])
+      : shortMatch
+        ? 2000 + Number(shortMatch[1])
+        : urlYear || hints.year || 2024;
 
     const level: ExamCategory =
       hints.level && hints.level !== 'AUTO'
@@ -741,20 +989,35 @@ function extractProbortonCards(html: string, urlStr: string, hints: ScrapeHints)
         : detectBoardFromUrlOrTags(urlStr, badges, level));
 
     const subject =
-      (hints.subject && hints.subject !== 'AUTO' ? hints.subject : badges[1]) || 'General';
-    const chapter = badges[2] && !/^\d{4}$/.test(badges[2]) ? badges[2] : 'Question Bank Archive';
+      (hints.subject && hints.subject !== 'AUTO' ? hints.subject : badges[1] || urlSubjectSeg) ||
+      'General';
+    const chapter =
+      badges[2] && !/^\d{4}$/.test(toAsciiDigits(badges[2])) ? badges[2] : 'Question Bank Archive';
 
-    const solWrapText = $card.find('.pyqb-seo-solution-wrap').text().replace(/\s+/g, ' ').trim();
-    const ansMatch = solWrapText.match(/সঠিক উত্তর:\s*([A-Dকখগঘ])/i);
-    let correctIdx = 0;
-    if (ansMatch) {
-      const ch = ansMatch[1].toUpperCase();
-      if (ch === 'B' || ch === 'খ') correctIdx = 1;
-      else if (ch === 'C' || ch === 'গ') correctIdx = 2;
-      else if (ch === 'D' || ch === 'ঘ') correctIdx = 3;
+    const attrAnsRaw = $card.attr('data-correct-opt');
+    const attrAns = attrAnsRaw != null && attrAnsRaw !== '' ? Number(attrAnsRaw) : -1;
+    let correctIdx = Number.isInteger(attrAns) && attrAns >= 0 && attrAns <= 3 ? attrAns : -1;
+
+    if (correctIdx === -1) {
+      const solWrapText = $card.find('.pyqb-seo-solution-wrap').text().replace(/\s+/g, ' ').trim();
+      const ansMatch = solWrapText.match(/সঠিক উত্তর:\s*([A-Dকখগঘ])/i);
+      if (ansMatch) {
+        const ch = ansMatch[1].toUpperCase();
+        correctIdx =
+          ch === 'B' || ch === 'খ'
+            ? 1
+            : ch === 'C' || ch === 'গ'
+              ? 2
+              : ch === 'D' || ch === 'ঘ'
+                ? 3
+                : 0;
+      } else {
+        correctIdx = 0;
+      }
     }
 
-    const explanation = $card.find('.pyqb-explanation').first().text().replace(/\s+/g, ' ').trim() || undefined;
+    const explanation =
+      $card.find('.pyqb-explanation').first().text().replace(/\s+/g, ' ').trim() || undefined;
 
     items.push({
       level,
@@ -772,6 +1035,83 @@ function extractProbortonCards(html: string, urlStr: string, hints: ScrapeHints)
       sourceTitle: 'Proborton Archive',
       verified: true,
     });
+  });
+
+  return items;
+}
+
+function extractProbortonCqCards(
+  html: string,
+  urlStr: string,
+  hints: ScrapeHints
+): DraftQuestion[] {
+  const $ = cheerio.load(html);
+  const items: DraftQuestion[] = [];
+  const labelMap: Array<'ক' | 'খ' | 'গ' | 'ঘ'> = ['ক', 'খ', 'গ', 'ঘ'];
+
+  $('.cq-card').each((_, cardEl) => {
+    const $card = $(cardEl);
+    const chips = $card
+      .find('.cq-head .cq-chip')
+      .map((__, c) => $(c).text().replace(/\s+/g, ' ').trim())
+      .get()
+      .filter(Boolean);
+
+    const chipStr = toAsciiDigits(chips.join(' '));
+    const yMatch = chipStr.match(/\b(199\d|20[0-2]\d)\b/);
+    const year = yMatch ? Number(yMatch[1]) : hints.year || 2024;
+
+    const board = chips[0] || (hints.board && hints.board !== 'AUTO' ? hints.board : 'All Boards');
+    const subjectChip = chips.find((c) => c.includes('📚'))?.replace(/📚/g, '').trim() || chips[2] || 'General';
+    const chapterChip =
+      chips.find((c) => c.startsWith('অধ্যায়:') || c.startsWith('অধ্যায়:'))?.replace(/^অধ্যা[য়য]:\s*/i, '').trim() ||
+      'Creative CQ Archive';
+
+    const level: ExamCategory =
+      hints.level && hints.level !== 'AUTO'
+        ? hints.level
+        : /ssc/i.test(chipStr)
+          ? 'SSC'
+          : 'HSC';
+
+    const stem = $card.find('.cq-udd-body').first().text().replace(/\s+/g, ' ').trim();
+    const subQuestions: NonNullable<DraftQuestion['subQuestions']> = [];
+
+    $card.find('.cq-parts .cq-part').each((idx, partEl) => {
+      const $part = $(partEl);
+      const rawLbl = $part.find('.cq-pl').first().text().trim();
+      const label: 'ক' | 'খ' | 'গ' | 'ঘ' =
+        rawLbl === 'ক' || rawLbl === 'খ' || rawLbl === 'গ' || rawLbl === 'ঘ'
+          ? rawLbl
+          : labelMap[idx] || 'ক';
+      const prompt = $part.find('.cq-qt').first().text().replace(/\s+/g, ' ').trim();
+      const marksAscii = toAsciiDigits($part.find('.cq-marks b').first().text().trim());
+      const marks = Number(marksAscii) || idx + 1;
+      const answer =
+        $part.find('.cq-sol').first().text().replace(/\s+/g, ' ').trim().slice(0, 1200) ||
+        'সমাধান সংযুক্ত।';
+
+      if (prompt) {
+        subQuestions.push({ label, marks, prompt, answer });
+      }
+    });
+
+    if (stem && subQuestions.length >= 2) {
+      items.push({
+        level,
+        type: 'CQ',
+        subject: hints.subject && hints.subject !== 'AUTO' ? hints.subject : subjectChip,
+        chapter: chapterChip,
+        board,
+        year,
+        stem,
+        subQuestions: subQuestions.slice(0, 4),
+        sourceType: 'url_scrape',
+        sourceUrl: urlStr,
+        sourceTitle: 'Proborton CQ Archive',
+        verified: true,
+      });
+    }
   });
 
   return items;
@@ -847,20 +1187,544 @@ function extractLessonKitsCards(html: string, urlStr: string, hints: ScrapeHints
   return items;
 }
 
-async function fetchCleanWebpage(url: string): Promise<{ text: string; title: string; rawHtml: string }> {
+function classifyChorchaBadge(
+  badge: string,
+  fallbackLevel: ExamCategory
+): { level: ExamCategory; board: string; year: number; isJobExam: boolean } {
+  const b = toAsciiDigits(badge).replace(/\s+/g, ' ').trim();
+  if (!b) {
+    return { level: fallbackLevel, board: 'Chorcha Archive', year: 0, isJobExam: false };
+  }
+
+  const isJobExam =
+    /(bcs|বিসিএস|dpe|primary|প্রাথমিক|ntrca|নিবন্ধন|bank|ব্যাংক|অধিদপ্তর|মন্ত্রণালয়|মন্ত্রণালয়|duet|diploma|সহকারী শিক্ষক|পুলিশ|ব্যাংকার্স)/i.test(
+      b
+    );
+
+  let level: ExamCategory = fallbackLevel;
+  if (/(afmc|mbbs|bds|mat|dat|medical)/i.test(b)) level = 'Medical';
+  else if (/(buet|ckruet|kuet|ruet|cuet|iut|butex|mist)/i.test(b)) level = 'Engineering';
+  else if (/(^\s*du\b|ঢা\.?\s*বি)/i.test(b)) level = 'DU';
+  else if (/(^\s*(?:ru|cu|ju)\b|রাবি|চবি|জাবি)/i.test(b)) level = 'RU_CU';
+  else if (/(agri|bau|sau|pstu|কৃষি)/i.test(b)) level = 'Agri';
+  else if (/(gst|sust|nstu|jnu|hstu|mbstu|pust|just|\bku\b|গুচ্ছ)/i.test(b)) level = 'GST';
+  else if (/ssc|এসএসসি/i.test(b)) level = 'SSC';
+  else if (
+    /(db|rb|cb|ctgb|sb|jb|bb|dinb|mb|msb|ঢা\.?\s*বো|রা\.?\s*বো|কু\.?\s*বো|চ\.?\s*বো|সি\.?\s*বো|য\.?\s*বো|ব\.?\s*বো|দি\.?\s*বো|ম\.?\s*বো|hsc|board|বোর্ড)/i.test(
+      b
+    )
+  ) {
+    level = 'HSC';
+  }
+
+  let year = 0;
+  const fullYear = b.match(/\b(199\d|20[0-2]\d)\b/);
+  if (fullYear) {
+    year = Number(fullYear[1]);
+  } else {
+    const shortMatch = b.match(/\b(0\d|1\d|2[0-6])(?:\s*[-–/]\s*\d{2})?\b/);
+    if (shortMatch) year = 2000 + Number(shortMatch[1]);
+  }
+
+  return { level, board: b, year, isJobExam };
+}
+
+function cleanChorchaCardText($: cheerio.CheerioAPI, el: ReturnType<cheerio.CheerioAPI>): string {
+  el.find('p, li, div').each((_, child) => {
+    const $c = $(child);
+    if ($c.children().length === 0) return;
+    $c.append(' ');
+  });
+  return el
+    .text()
+    .replace(/\u200B/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function extractChorchaQuestionCard(
+  html: string,
+  urlStr: string,
+  hints: ScrapeHints = {}
+): { questions: DraftQuestion[]; relatedLinks: string[]; isJobExam: boolean } {
+  const $ = cheerio.load(html);
+  const items: DraftQuestion[] = [];
+  const relatedLinks: string[] = [];
+
+  const containers = $('.container[vt-name]');
+  const $container = containers.length > 0 ? containers.last() : $('main').first();
+  $container.find('.katex-mathml').remove();
+
+  // Collect Related Question links for topic-clustered crawling
+  $container.find('a[href^="/question/"]').each((_, aEl) => {
+    const href = $(aEl).attr('href');
+    if (!href) return;
+    try {
+      const abs = new URL(href, 'https://chorcha.net').toString();
+      if (!relatedLinks.includes(abs)) relatedLinks.push(abs);
+    } catch {
+      // ignore invalid href
+    }
+  });
+
+  const topic = $container.find('> div').first().find('p').first().text().replace(/\s+/g, ' ').trim();
+  const $card = $container.find('.md\\:col-span-2').first();
+  if ($card.length === 0) {
+    return { questions: [], relatedLinks, isJobExam: false };
+  }
+
+  const tags = $card
+    .find('.tag, span[class*="tag-"]')
+    .map((_, el) => $(el).text().replace(/\s+/g, ' ').trim())
+    .get()
+    .filter(Boolean);
+
+  const fallbackLevel: ExamCategory =
+    hints.level && hints.level !== 'AUTO' ? hints.level : 'HSC';
+  const badgeMeta = classifyChorchaBadge(tags[0] ?? '', fallbackLevel);
+  if (badgeMeta.isJobExam && !hints.board) {
+    return { questions: [], relatedLinks, isJobExam: true };
+  }
+
+  const finalLevel = hints.level && hints.level !== 'AUTO' ? hints.level : badgeMeta.level;
+  const finalBoard =
+    hints.board && hints.board !== 'AUTO' && hints.board !== 'Chorcha Archive'
+      ? hints.board
+      : badgeMeta.board;
+  const finalYear = badgeMeta.year || hints.year || 0;
+  const subjectHint =
+    hints.subject && hints.subject !== 'AUTO' && hints.subject.trim()
+      ? hints.subject.trim()
+      : '';
+
+  const $buttons = $card.find('button');
+  if ($buttons.length >= 2) {
+    const promptEl = $card.find('.qDybqa_card').first();
+    const qText = cleanChorchaCardText($, promptEl)
+      .replace(/^[০-৯\d]+[.)।:\-\s]+/u, '')
+      .trim();
+
+    if (!qText || qText.length < 6) {
+      return { questions: [], relatedLinks, isJobExam: false };
+    }
+
+    const options: string[] = [];
+    let correctIdx = -1;
+    $buttons.each((idx, btnEl) => {
+      const $btn = $(btnEl);
+      const cls = $btn.attr('class') || '';
+      const spanCls = $btn.find('span').first().attr('class') || '';
+      if (cls.includes('#017A47') || spanCls.includes('#017A47')) {
+        correctIdx = idx;
+      }
+      const optCard = $btn.find('.qDybqa_card').first();
+      const optText =
+        optCard.length > 0
+          ? cleanChorchaCardText($, optCard)
+          : $btn.text().replace(/^[কখগঘA-D০-৯\d][.)।:\-\s]*/u, '').trim();
+      if (optText) options.push(optText);
+    });
+
+    // Only keep MCQs where the verified green #017A47 answer marker is present
+    if (options.length >= 2 && correctIdx >= 0 && correctIdx < options.length) {
+      while (options.length < 4) options.push('উপরের কোনোটিই নয়');
+      items.push({
+        level: finalLevel,
+        type: 'MCQ',
+        subject: subjectHint,
+        chapter: topic || 'Chorcha Question Archive',
+        board: finalBoard,
+        year: finalYear,
+        questionText: qText,
+        options: options.slice(0, 4),
+        correctOptionIndex: correctIdx,
+        sourceType: 'url_scrape',
+        sourceUrl: urlStr,
+        sourceTitle: 'Chorcha Public Archive',
+        verified: true,
+      });
+    }
+  } else {
+    // Check CQ (সৃজনশীল) card structure
+    const cardTexts = $card
+      .find('.qDybqa_card')
+      .map((_, el) => cleanChorchaCardText($, $(el)))
+      .get()
+      .filter(Boolean);
+    if (cardTexts.length >= 3) {
+      const stem = cardTexts[0].replace(/^[০-৯\d]+[.)।:\-\s]+/u, '').trim();
+      const labels: Array<'ক' | 'খ' | 'গ' | 'ঘ'> = ['ক', 'খ', 'গ', 'ঘ'];
+      const marks = [1, 2, 3, 4];
+      const subs = cardTexts.slice(1, 5).map((txt, idx) => ({
+        label: labels[idx],
+        prompt: txt.replace(/^[কখগঘ]\s*[.)।:\-\s]+/u, '').trim(),
+        answer: 'বোর্ড সিলেবাস ও পাঠ্যবই অনুযায়ী উত্তর লিখতে হবে।',
+        marks: marks[idx],
+      }));
+      if (stem.length >= 12 && subs.length >= 2) {
+        items.push({
+          level: finalLevel,
+          type: 'CQ',
+          subject: subjectHint,
+          chapter: topic || 'Chorcha CQ Archive',
+          board: finalBoard,
+          year: finalYear,
+          stem,
+          subQuestions: subs,
+          sourceType: 'url_scrape',
+          sourceUrl: urlStr,
+          sourceTitle: 'Chorcha Public Archive',
+          verified: true,
+        });
+      }
+    }
+  }
+
+  return { questions: items, relatedLinks, isJobExam: false };
+}
+
+export interface EducatumGroup {
+  id: number;
+  name: string;
+  description?: string;
+  subjects_count?: number;
+  questions_count?: number;
+}
+
+export interface EducatumSubject {
+  id: number;
+  name: string;
+  chapters_count?: number;
+  questions_count?: number;
+}
+
+export interface EducatumChapter {
+  id: number;
+  name: string;
+  count?: number;
+}
+
+function decodeInertiaPageProp(html: string): Record<string, unknown> | null {
+  const match = html.match(/data-page="([^"]+)"/);
+  if (!match) return null;
+  const decoded = match[1]
+    .replace(/&quot;/g, '"')
+    .replace(/&amp;/g, '&')
+    .replace(/&#039;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>');
+  try {
+    return JSON.parse(decoded) as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchEducatumCatalog(params?: {
+  groupId?: number;
+  subjectId?: number;
+}): Promise<{
+  groups: EducatumGroup[];
+  subjects: EducatumSubject[];
+  chapters: EducatumChapter[];
+  activeGroup?: EducatumGroup;
+  activeSubject?: EducatumSubject;
+}> {
+  const indexHtml = await fetchCleanWebpage('https://educatumschool.com/mcq-world').then(
+    (r) => r.rawHtml
+  );
+  const indexData = decodeInertiaPageProp(indexHtml);
+  const indexProps = (indexData?.props ?? {}) as Record<string, unknown>;
+  const groups = Array.isArray(indexProps.groups) ? (indexProps.groups as EducatumGroup[]) : [];
+
+  let subjects: EducatumSubject[] = [];
+  let chapters: EducatumChapter[] = [];
+  let activeGroup: EducatumGroup | undefined;
+  let activeSubject: EducatumSubject | undefined;
+
+  const targetGroupId = params?.groupId ?? groups[0]?.id;
+  if (targetGroupId) {
+    const grpHtml = await fetchCleanWebpage(
+      `https://educatumschool.com/mcq-world/group/${targetGroupId}`
+    ).then((r) => r.rawHtml);
+    const grpData = decodeInertiaPageProp(grpHtml);
+    const grpProps = (grpData?.props ?? {}) as Record<string, unknown>;
+    activeGroup = grpProps.group as EducatumGroup | undefined;
+    subjects = Array.isArray(grpProps.subjects) ? (grpProps.subjects as EducatumSubject[]) : [];
+  }
+
+  const targetSubjectId = params?.subjectId ?? subjects[0]?.id;
+  if (targetSubjectId) {
+    const subHtml = await fetchCleanWebpage(
+      `https://educatumschool.com/mcq-world/subject/${targetSubjectId}`
+    ).then((r) => r.rawHtml);
+    const subData = decodeInertiaPageProp(subHtml);
+    const subProps = (subData?.props ?? {}) as Record<string, unknown>;
+    activeSubject = subProps.subject as EducatumSubject | undefined;
+    chapters = Array.isArray(subProps.chapters) ? (subProps.chapters as EducatumChapter[]) : [];
+  }
+
+  return { groups, subjects, chapters, activeGroup, activeSubject };
+}
+
+function mapEducatumQuestionList(
+  rawList: unknown[],
+  urlStr: string,
+  hints: ScrapeHints,
+  chapterName?: string,
+  subjectName?: string
+): DraftQuestion[] {
+  const out: DraftQuestion[] = [];
+  for (const item of rawList) {
+    if (!item || typeof item !== 'object') continue;
+    const r = item as Record<string, unknown>;
+    const qText = String(r.question ?? r.title ?? r.question_text ?? '').trim();
+    if (!qText || qText.length < 5) continue;
+
+    let options: string[] = [];
+    if (Array.isArray(r.options)) {
+      options = r.options
+        .map((o) =>
+          typeof o === 'string'
+            ? o.trim()
+            : String((o as Record<string, unknown>).text ?? (o as Record<string, unknown>).option ?? '').trim()
+        )
+        .filter(Boolean);
+    } else {
+      options = [r.option_a ?? r.a ?? r.opt1, r.option_b ?? r.b ?? r.opt2, r.option_c ?? r.c ?? r.opt3, r.option_d ?? r.d ?? r.opt4]
+        .map((x) => String(x ?? '').trim())
+        .filter(Boolean);
+    }
+    if (options.length < 2) continue;
+    while (options.length < 4) options.push('উপরের কোনোটিই নয়');
+
+    const rawAns = r.correct_answer ?? r.answer ?? r.correct_option ?? 0;
+    let ansIdx = 0;
+    if (typeof rawAns === 'number' && rawAns >= 0 && rawAns <= 3) ansIdx = rawAns;
+    else {
+      const s = String(rawAns).trim().toLowerCase();
+      if (s === 'b' || s === '2' || s === 'খ' || s === 'option_b') ansIdx = 1;
+      else if (s === 'c' || s === '3' || s === 'গ' || s === 'option_c') ansIdx = 2;
+      else if (s === 'd' || s === '4' || s === 'ঘ' || s === 'option_d') ansIdx = 3;
+    }
+
+    out.push({
+      level: hints.level && hints.level !== 'AUTO' ? hints.level : 'HSC',
+      type: 'MCQ',
+      subject:
+        (hints.subject && hints.subject !== 'AUTO' ? hints.subject : '') ||
+        subjectName ||
+        String(r.subject ?? '').trim() ||
+        '',
+      chapter: chapterName || String(r.chapter ?? 'Educatum MCQ World').trim(),
+      board: hints.board && hints.board !== 'AUTO' ? hints.board : 'All Boards',
+      year: hints.year || 2024,
+      questionText: qText,
+      options: options.slice(0, 4),
+      correctOptionIndex: ansIdx,
+      explanation: String(r.explanation ?? r.solution ?? '').trim() || undefined,
+      sourceType: 'url_scrape',
+      sourceUrl: urlStr,
+      sourceTitle: 'Educatum School MCQ World',
+      verified: true,
+    });
+  }
+  return out;
+}
+
+async function scrapeEducatumUrl(
+  urlStr: string,
+  hints: ScrapeHints = {}
+): Promise<{
+  questions: DraftQuestion[];
+  pageTitle: string;
+  discoveredLinks?: string[];
+}> {
+  const parsed = new URL(urlStr);
+  const cookie = hints.sessionCookie?.trim();
+
+  // Extract XSRF-TOKEN from cookie if supplied by user for their own logged-in session
+  const xsrfMatch = cookie?.match(/XSRF-TOKEN=([^;]+)/);
+  const xsrf = xsrfMatch ? decodeURIComponent(xsrfMatch[1]) : '';
+  const headers: Record<string, string> = {
+    'User-Agent':
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+    Accept: 'text/html,application/json,application/xhtml+xml',
+  };
+  if (cookie) headers.Cookie = cookie;
+  if (xsrf) headers['X-XSRF-TOKEN'] = xsrf;
+
+  // Support direct chapter start shortcut e.g. /mcq-world/chapter/437 or /mcq-world/start/437
+  const chapterStartMatch = parsed.pathname.match(/\/mcq-world\/(?:chapter|start)\/(\d+)/);
+  if (chapterStartMatch) {
+    if (!cookie) {
+      throw new Error(
+        'Educatum MCQ World chapter quizzes require a free OTP account login on educatumschool.com. Paste your logged-in browser Cookie in the Session Cookie box (or paste the quiz text in Paste / OCR).'
+      );
+    }
+    const startRes = await fetch('https://educatumschool.com/mcq-world/start', {
+      method: 'POST',
+      headers: {
+        ...headers,
+        'Content-Type': 'application/json',
+        Accept: 'text/html,application/xhtml+xml,application/json',
+      },
+      body: JSON.stringify({
+        chapter_ids: [Number(chapterStartMatch[1])],
+        total: 100,
+        duration: 20,
+        negative_mark: 0,
+      }),
+      redirect: 'follow',
+    });
+    if (startRes.status === 401 || startRes.url.includes('/login')) {
+      throw new Error(
+        'Educatum session cookie expired or invalid (401 Unauthenticated). Or use the 1-Click Browser Exporter in Site Crawler while logged in on Chrome.'
+      );
+    }
+    const examMatch = startRes.url.match(/\/mcq-world\/(\d+)/);
+    let finalHtml = await startRes.text();
+    let finalUrl = startRes.url || urlStr;
+
+    if (examMatch) {
+      const examId = examMatch[1];
+      const subRes = await fetch(`https://educatumschool.com/mcq-world/${examId}/submit`, {
+        method: 'POST',
+        headers: {
+          ...headers,
+          'Content-Type': 'application/json',
+          Accept: 'text/html,application/xhtml+xml,application/json',
+        },
+        body: JSON.stringify({ answers: {} }),
+        redirect: 'follow',
+      });
+      finalUrl = subRes.url || `https://educatumschool.com/mcq-world/${examId}/result`;
+      finalHtml = await subRes.text();
+      if (!finalUrl.includes('/result')) {
+        const resPage = await fetch(`https://educatumschool.com/mcq-world/${examId}/result`, {
+          headers,
+        });
+        if (resPage.ok) {
+          finalUrl = resPage.url;
+          finalHtml = await resPage.text();
+        }
+      }
+    }
+
+    const qPage = decodeInertiaPageProp(finalHtml);
+    const props = (qPage?.props ?? {}) as Record<string, unknown>;
+    const rawList = (props.questions || props.mcqs || (props.quiz as Record<string, unknown>)?.questions || []) as unknown[];
+    const subjName = (props.exam as Record<string, unknown> | undefined)?.subject as { name?: string } | undefined;
+    return {
+      questions: mapEducatumQuestionList(rawList, finalUrl, hints, undefined, subjName?.name),
+      pageTitle: 'Educatum MCQ Quiz',
+    };
+  }
+
+  const res = await fetch(urlStr, { headers, redirect: 'manual' });
+  if (res.status >= 300 && res.status < 400) {
+    const loc = res.headers.get('location') || '';
+    if (loc.includes('/login')) {
+      throw new Error(
+        'Educatum quiz pages (/mcq-world/{id}) redirect to /login unless logged in. Public pages show the 46-subject catalog (75,738 questions), and you can supply your logged-in Session Cookie to import chapters.'
+      );
+    }
+  }
+  if (!res.ok) {
+    throw new Error(`HTTP ${res.status} from educatumschool.com`);
+  }
+
+  const html = await res.text();
+  const pageData = decodeInertiaPageProp(html);
+  const props = (pageData?.props ?? {}) as Record<string, unknown>;
+  const component = String(pageData?.component ?? '');
+
+  // If this is a quiz/result Inertia page (authenticated)
+  const rawQuestions =
+    (Array.isArray(props.questions) && props.questions) ||
+    (Array.isArray(props.mcqs) && props.mcqs) ||
+    (Array.isArray((props.quiz as Record<string, unknown> | undefined)?.questions) &&
+      ((props.quiz as Record<string, unknown>).questions as unknown[])) ||
+    null;
+
+  if (rawQuestions && rawQuestions.length > 0) {
+    const subjectObj = props.subject as Record<string, unknown> | undefined;
+    const chapterObj = props.chapter as Record<string, unknown> | undefined;
+    return {
+      questions: mapEducatumQuestionList(
+        rawQuestions,
+        urlStr,
+        hints,
+        chapterObj?.name ? String(chapterObj.name) : undefined,
+        subjectObj?.name ? String(subjectObj.name) : undefined
+      ),
+      pageTitle: `Educatum · ${component || 'MCQ World'}`,
+    };
+  }
+
+  // Otherwise it is a public index/group/subject catalog page
+  const discoveredLinks: string[] = [];
+  if (Array.isArray(props.groups)) {
+    for (const g of props.groups as Array<{ id?: number }>) {
+      if (g?.id) discoveredLinks.push(`https://educatumschool.com/mcq-world/group/${g.id}`);
+    }
+  }
+  if (Array.isArray(props.subjects)) {
+    for (const s of props.subjects as Array<{ id?: number }>) {
+      if (s?.id) discoveredLinks.push(`https://educatumschool.com/mcq-world/subject/${s.id}`);
+    }
+  }
+  if (Array.isArray(props.chapters)) {
+    for (const ch of props.chapters as Array<{ id?: number }>) {
+      if (ch?.id) discoveredLinks.push(`https://educatumschool.com/mcq-world/chapter/${ch.id}`);
+    }
+  }
+
+  if (discoveredLinks.length > 0 && !cookie) {
+    throw new Error(
+      `Educatum catalog loaded (${discoveredLinks.length} groups/subjects/chapters discovered). Starting a chapter test requires free mobile-OTP login on educatumschool.com — open the Educatum Catalog panel or add your logged-in Session Cookie to scrape chapters.`
+    );
+  }
+
+  return {
+    questions: [],
+    pageTitle: 'Educatum MCQ World Catalog',
+    discoveredLinks,
+  };
+}
+
+async function fetchCleanWebpage(
+  url: string,
+  extraHeaders?: Record<string, string>
+): Promise<{ text: string; title: string; rawHtml: string }> {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 14000);
 
   try {
-    const res = await fetch(url, {
+    let res = await fetch(url, {
       signal: controller.signal,
       headers: {
         'User-Agent':
           'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
         Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
         'Accept-Language': 'bn-BD,bn;q=0.9,en-US;q=0.8,en;q=0.7',
+        ...(extraHeaders ?? {}),
       },
     });
+
+    if (res.status === 429) {
+      await new Promise((r) => setTimeout(r, 1800));
+      res = await fetch(url, {
+        signal: controller.signal,
+        headers: {
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+          Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+          'Accept-Language': 'bn-BD,bn;q=0.9,en-US;q=0.8,en;q=0.7',
+          ...(extraHeaders ?? {}),
+        },
+      });
+    }
 
     if (!res.ok) {
       throw new Error(`HTTP ${res.status}`);
@@ -895,6 +1759,7 @@ export async function scrapeUrlQuestions(
   pageTitle: string;
   method: 'cheerio_direct' | 'cheerio_fetch' | 'gemini_url_context';
   extractedCharacters: number;
+  discoveredLinks?: string[];
 }> {
   const validUrl = validatePublicUrl(rawUrl);
 
@@ -906,12 +1771,29 @@ export async function scrapeUrlQuestions(
   const isDeterministicHost =
     validUrl.hostname.includes('sattacademy.com') ||
     validUrl.hostname.includes('ourschool.bd') ||
+    validUrl.hostname.includes('admissiontestbd.com') ||
     validUrl.hostname.includes('obhyash.com') ||
     validUrl.hostname.includes('proborton.org') ||
-    validUrl.hostname.includes('lessonkits.com');
+    validUrl.hostname.includes('lessonkits.com') ||
+    validUrl.hostname.includes('chorcha.net') ||
+    validUrl.hostname.includes('educatumschool.com');
+
+  if (validUrl.hostname.includes('educatumschool.com')) {
+    const eduRes = await scrapeEducatumUrl(validUrl.toString(), hints);
+    return {
+      questions: eduRes.questions,
+      pageTitle: eduRes.pageTitle,
+      method: 'cheerio_direct',
+      extractedCharacters: eduRes.questions.length * 120,
+      discoveredLinks: eduRes.discoveredLinks,
+    };
+  }
 
   try {
-    const fetched = await fetchCleanWebpage(validUrl.toString());
+    const extraHeaders = hints.sessionCookie?.trim()
+      ? { Cookie: hints.sessionCookie.trim() }
+      : undefined;
+    const fetched = await fetchCleanWebpage(validUrl.toString(), extraHeaders);
     pageText = fetched.text;
     rawHtml = fetched.rawHtml;
     pageTitle = fetched.title;
@@ -933,11 +1815,24 @@ export async function scrapeUrlQuestions(
     };
   }
 
-  // Fast zero-LLM deterministic extraction for OurSchool BD structured cards
+  // Fast zero-LLM deterministic extraction for OurSchool BD structured cards (+ ?page=2..N links)
   if (rawHtml && validUrl.hostname.includes('ourschool.bd')) {
     const ourSchoolCards = extractOurSchoolCards(rawHtml, validUrl.toString(), hints);
+    const paginationLinks = discoverOurSchoolPaginationUrls(rawHtml, validUrl.toString());
     return {
       questions: ourSchoolCards,
+      pageTitle,
+      method: 'cheerio_direct',
+      extractedCharacters: rawHtml.length,
+      discoveredLinks: paginationLinks.length > 0 ? paginationLinks : undefined,
+    };
+  }
+
+  // Fast zero-LLM deterministic extraction for AdmissionTestBD Medical 2016-2026 & Study chapters
+  if (rawHtml && validUrl.hostname.includes('admissiontestbd.com')) {
+    const admCards = extractAdmissionTestBdCards(rawHtml, validUrl.toString(), hints);
+    return {
+      questions: admCards,
       pageTitle,
       method: 'cheerio_direct',
       extractedCharacters: rawHtml.length,
@@ -955,9 +1850,13 @@ export async function scrapeUrlQuestions(
     };
   }
 
-  // Fast zero-LLM deterministic extraction for Proborton structured cards
+  // Fast zero-LLM deterministic extraction for Proborton MCQ & CQ structured cards
   if (rawHtml && validUrl.hostname.includes('proborton.org')) {
-    const probortonCards = extractProbortonCards(rawHtml, validUrl.toString(), hints);
+    const cqCards = validUrl.pathname.startsWith('/cq/')
+      ? extractProbortonCqCards(rawHtml, validUrl.toString(), hints)
+      : [];
+    const probortonCards =
+      cqCards.length > 0 ? cqCards : extractProbortonCards(rawHtml, validUrl.toString(), hints);
     return {
       questions: probortonCards,
       pageTitle,
@@ -974,6 +1873,18 @@ export async function scrapeUrlQuestions(
       pageTitle,
       method: 'cheerio_direct',
       extractedCharacters: rawHtml.length,
+    };
+  }
+
+  // Fast zero-LLM deterministic extraction for Chorcha public /question/... pages (+ Related links)
+  if (rawHtml && validUrl.hostname.includes('chorcha.net')) {
+    const chorchaRes = extractChorchaQuestionCard(rawHtml, validUrl.toString(), hints);
+    return {
+      questions: chorchaRes.questions,
+      pageTitle,
+      method: 'cheerio_direct',
+      extractedCharacters: rawHtml.length,
+      discoveredLinks: chorchaRes.relatedLinks.length > 0 ? chorchaRes.relatedLinks : undefined,
     };
   }
 

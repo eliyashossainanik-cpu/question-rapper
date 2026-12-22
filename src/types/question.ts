@@ -64,6 +64,47 @@ export interface QuestionStats {
   bySource: Record<SourceType, number>;
 }
 
+export interface CoverageYearRow {
+  year: number;
+  BUET: number;
+  OtherEng: number;
+  Medical: number;
+  HSC: number;
+  DU: number;
+  SSC: number;
+  OtherUni: number;
+  total: number;
+}
+
+export interface TrackSubjectStat {
+  subject: string;
+  total: number;
+  mcq: number;
+  cq: number;
+  written: number;
+  minYear: number | null;
+  maxYear: number | null;
+}
+
+export interface TrackCoverageSummary {
+  trackId: string;
+  label: string;
+  total: number;
+  datedTotal: number;
+  undatedTotal: number;
+  minYear: number | null;
+  maxYear: number | null;
+  subjects: TrackSubjectStat[];
+}
+
+export interface CoverageMatrix {
+  total: number;
+  datedTotal: number;
+  undatedCorpusCount: number;
+  years: CoverageYearRow[];
+  tracks: TrackCoverageSummary[];
+}
+
 export const BATCH_LEVELS: Array<{ id: BatchLevel; label: string }> = [
   { id: 'HSC', label: 'HSC (+ Admission)' },
   { id: 'SSC', label: 'SSC (9th–10th)' },

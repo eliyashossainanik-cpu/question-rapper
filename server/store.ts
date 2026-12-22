@@ -5,20 +5,27 @@ import * as XLSX from 'xlsx';
 import { SOURCE_DIRECTORY } from '../src/data/sourceRegistry.ts';
 import type {
   BatchLevel,
+  CoverageMatrix,
+  CoverageYearRow,
   Department,
   ExamCategory,
   QuestionItem,
   QuestionStats,
   QuestionType,
   SourceType,
+  TrackCoverageSummary,
+  TrackSubjectStat,
 } from '../src/types/question.ts';
 import { SEED_QUESTIONS } from './seedData.ts';
-import { normalizeQuestionTaxonomy } from './taxonomy.ts';
+import { isHighQualityQuestion, normalizeQuestionTaxonomy } from './taxonomy.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const DB_FILE = path.join(DATA_DIR, 'questions.json');
+const CRAWLED_FILE = path.join(DATA_DIR, 'crawled_urls.json');
 
 let startupNormalized = false;
+let cachedQuestions: QuestionItem[] | null = null;
+let cachedCrawledUrls: Set<string> | null = null;
 
 function ensureDb(): void {
   if (!fs.existsSync(DATA_DIR)) {
@@ -32,6 +39,7 @@ function ensureDb(): void {
 
 export function canonicalizePromptText(text: string): string {
   return text
+    .normalize('NFC')
     .replace(/[\u200B-\u200D\uFEFF]/g, '')
     .replace(/^(?:প্রশ্ন\s*[:\-]?\s*)?[০-৯\d]+[।.)\]:\-]+\s*/u, '')
     .replace(/[.,।?!;:'"“”‘’()\[\]{}]+/gu, ' ')
@@ -61,36 +69,96 @@ export function normalizeForDedupe(
 }
 
 function readRawQuestions(): QuestionItem[] {
+  if (cachedQuestions) return cachedQuestions;
   ensureDb();
   try {
     const raw = fs.readFileSync(DB_FILE, 'utf-8');
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? (parsed as QuestionItem[]) : [];
+    cachedQuestions = Array.isArray(parsed) ? (parsed as QuestionItem[]) : [];
+    return cachedQuestions;
   } catch {
-    return [...SEED_QUESTIONS];
+    cachedQuestions = [...SEED_QUESTIONS];
+    return cachedQuestions;
   }
 }
 
 export function writeQuestions(items: QuestionItem[]): void {
   ensureDb();
+  cachedQuestions = items;
   const tmpFile = `${DB_FILE}.tmp`;
-  fs.writeFileSync(tmpFile, JSON.stringify(items, null, 2), 'utf-8');
+  fs.writeFileSync(tmpFile, JSON.stringify(items), 'utf-8');
   fs.renameSync(tmpFile, DB_FILE);
+}
+
+export function readCrawledUrls(): Set<string> {
+  if (cachedCrawledUrls) return new Set(cachedCrawledUrls);
+  ensureDb();
+  const urls = new Set<string>();
+  for (const q of readQuestions()) {
+    if (q.sourceUrl) urls.add(q.sourceUrl);
+  }
+  try {
+    if (fs.existsSync(CRAWLED_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(CRAWLED_FILE, 'utf-8'));
+      if (Array.isArray(parsed)) {
+        for (const u of parsed) {
+          if (typeof u === 'string' && u) urls.add(u);
+        }
+      }
+    }
+  } catch {
+    // ignore corrupt cache file
+  }
+  cachedCrawledUrls = urls;
+  return new Set(urls);
+}
+
+export function markCrawledUrls(urls: string[]): void {
+  if (urls.length === 0) return;
+  if (!cachedCrawledUrls) readCrawledUrls();
+  let changed = false;
+  for (const u of urls) {
+    if (u && !cachedCrawledUrls!.has(u)) {
+      cachedCrawledUrls!.add(u);
+      changed = true;
+    }
+  }
+  if (!changed) return;
+  ensureDb();
+  const tmpFile = `${CRAWLED_FILE}.tmp`;
+  fs.writeFileSync(tmpFile, JSON.stringify(Array.from(cachedCrawledUrls!)), 'utf-8');
+  fs.renameSync(tmpFile, CRAWLED_FILE);
 }
 
 export function normalizeAndDedupeAll(): {
   beforeCount: number;
   afterCount: number;
   removedDuplicates: number;
+  removedLowQuality: number;
   normalizedCount: number;
 } {
   const raw = readRawQuestions();
+  const hasRealQuestions = raw.some((q) => q.sourceType !== 'seed');
   const beforeCount = raw.length;
   const dedupedMap = new Map<string, QuestionItem>();
   let normalizedCount = 0;
+  let removedLowQuality = 0;
 
   for (const item of raw) {
+    if (hasRealQuestions && item.sourceType === 'seed') {
+      removedLowQuality++;
+      continue;
+    }
+    if (!isHighQualityQuestion(item)) {
+      removedLowQuality++;
+      continue;
+    }
     const normalized = normalizeQuestionTaxonomy(item);
+    const srcLow = (normalized.sourceUrl ?? '').toLowerCase();
+    if (!normalized.verified && (srcLow.includes('benqa') || srcLow.includes('banglamedqa'))) {
+      normalized.verified = true;
+      normalizedCount++;
+    }
     if (
       normalized.batch !== item.batch ||
       normalized.department !== item.department ||
@@ -120,8 +188,8 @@ export function normalizeAndDedupeAll(): {
   }
 
   const next = Array.from(dedupedMap.values());
-  const removedDuplicates = beforeCount - next.length;
-  if (removedDuplicates > 0 || normalizedCount > 0) {
+  const removedDuplicates = beforeCount - removedLowQuality - next.length;
+  if (removedLowQuality > 0 || removedDuplicates > 0 || normalizedCount > 0) {
     writeQuestions(next);
   }
   startupNormalized = true;
@@ -130,6 +198,7 @@ export function normalizeAndDedupeAll(): {
     beforeCount,
     afterCount: next.length,
     removedDuplicates,
+    removedLowQuality,
     normalizedCount,
   };
 }
@@ -152,6 +221,8 @@ export interface QuestionFilter {
   board?: string;
   year?: number | 'ALL';
   search?: string;
+  limit?: number;
+  offset?: number;
 }
 
 const BATCH_SORT_ORDER: Record<BatchLevel, number> = { HSC: 0, SSC: 1 };
@@ -166,7 +237,7 @@ export function queryQuestions(filter: QuestionFilter = {}): QuestionItem[] {
   const all = readQuestions();
   const searchLower = filter.search?.trim().toLowerCase() ?? '';
 
-  return all
+  const filtered = all
     .filter((q) => {
       if (filter.batch && filter.batch !== 'ALL' && q.batch !== filter.batch) return false;
       if (filter.department && filter.department !== 'ALL' && q.department !== filter.department)
@@ -175,7 +246,8 @@ export function queryQuestions(filter: QuestionFilter = {}): QuestionItem[] {
       if (filter.type && filter.type !== 'ALL' && q.type !== filter.type) return false;
       if (filter.subject && filter.subject !== 'ALL' && q.subject !== filter.subject) return false;
       if (filter.board && filter.board !== 'ALL' && q.board !== filter.board) return false;
-      if (filter.year && filter.year !== 'ALL' && q.year !== Number(filter.year)) return false;
+      if (filter.year !== undefined && filter.year !== 'ALL' && q.year !== Number(filter.year))
+        return false;
       if (searchLower) {
         const hay = [
           q.batch ?? '',
@@ -184,13 +256,11 @@ export function queryQuestions(filter: QuestionFilter = {}): QuestionItem[] {
           q.subject,
           q.chapter,
           q.board,
-          String(q.year),
+          q.year > 0 ? String(q.year) : 'corpus',
           q.questionText ?? '',
           q.stem ?? '',
           q.writtenPrompt ?? '',
-          q.writtenAnswer ?? '',
           ...(q.options ?? []),
-          ...(q.subQuestions?.map((s) => `${s.prompt} ${s.answer}`) ?? []),
         ]
           .join(' ')
           .toLowerCase();
@@ -211,19 +281,49 @@ export function queryQuestions(filter: QuestionFilter = {}): QuestionItem[] {
       if (b.year !== a.year) return b.year - a.year;
       return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
     });
+
+  if (filter.limit && filter.limit > 0) {
+    const start = Math.max(0, filter.offset ?? 0);
+    return filtered.slice(start, start + filter.limit);
+  }
+  return filtered;
+}
+
+export function queryQuestionsPaginated(filter: QuestionFilter = {}): {
+  questions: QuestionItem[];
+  filteredTotal: number;
+  total: number;
+} {
+  const all = readQuestions();
+  const { limit, offset, ...rest } = filter;
+  const fullFiltered = queryQuestions(rest);
+  const start = Math.max(0, offset ?? 0);
+  const questions =
+    limit && limit > 0 ? fullFiltered.slice(start, start + limit) : fullFiltered;
+  return {
+    questions,
+    filteredTotal: fullFiltered.length,
+    total: all.length,
+  };
 }
 
 export function saveQuestions(incoming: Omit<QuestionItem, 'id' | 'createdAt'>[]): {
   added: QuestionItem[];
   skippedDuplicates: number;
+  rejectedLowQuality: number;
   total: number;
 } {
   const existing = readQuestions();
   const seen = new Set(existing.map(normalizeForDedupe));
   const added: QuestionItem[] = [];
   let skippedDuplicates = 0;
+  let rejectedLowQuality = 0;
 
   for (const rawItem of incoming) {
+    if (!isHighQualityQuestion(rawItem)) {
+      rejectedLowQuality += 1;
+      continue;
+    }
     const normalized = normalizeQuestionTaxonomy(rawItem);
     const key = normalizeForDedupe(normalized);
     if (seen.has(key)) {
@@ -242,10 +342,10 @@ export function saveQuestions(incoming: Omit<QuestionItem, 'id' | 'createdAt'>[]
   if (added.length > 0) {
     const next = [...added, ...existing];
     writeQuestions(next);
-    return { added, skippedDuplicates, total: next.length };
+    return { added, skippedDuplicates, rejectedLowQuality, total: next.length };
   }
 
-  return { added, skippedDuplicates, total: existing.length };
+  return { added, skippedDuplicates, rejectedLowQuality, total: existing.length };
 }
 
 export function updateQuestion(id: string, patch: Partial<QuestionItem>): QuestionItem | null {
@@ -341,6 +441,151 @@ export function getQuestionStats(): QuestionStats {
   };
 }
 
+export function getCoverageMatrix(): CoverageMatrix {
+  const all = readQuestions();
+
+  const yearMap = new Map<number, CoverageYearRow>();
+  for (let y = 2026; y >= 2000; y--) {
+    yearMap.set(y, {
+      year: y,
+      BUET: 0,
+      OtherEng: 0,
+      Medical: 0,
+      HSC: 0,
+      DU: 0,
+      SSC: 0,
+      OtherUni: 0,
+      total: 0,
+    });
+  }
+
+  let datedTotal = 0;
+  let undatedCorpusCount = 0;
+
+  interface SubjectAcc {
+    total: number;
+    mcq: number;
+    cq: number;
+    written: number;
+    minYear: number | null;
+    maxYear: number | null;
+  }
+  interface TrackAcc {
+    trackId: string;
+    label: string;
+    total: number;
+    datedTotal: number;
+    undatedTotal: number;
+    minYear: number | null;
+    maxYear: number | null;
+    subjects: Map<string, SubjectAcc>;
+  }
+
+  const trackConfigs: Array<{ id: string; label: string; match: (q: QuestionItem) => boolean }> = [
+    { id: 'BUET', label: 'BUET (Bangladesh University of Engineering & Tech)', match: (q) => q.board === 'BUET' },
+    {
+      id: 'Engineering',
+      label: 'Engineering All (BUET, CKRUET, CUET, KUET, RUET, IUT, MIST)',
+      match: (q) => q.level === 'Engineering',
+    },
+    { id: 'Medical', label: 'Medical & Dental (MBBS, BDS, AFMC)', match: (q) => q.level === 'Medical' },
+    { id: 'HSC', label: 'HSC Board + Academic Corpus', match: (q) => q.level === 'HSC' },
+    { id: 'DU', label: 'Dhaka University (DU)', match: (q) => q.level === 'DU' },
+    { id: 'SSC', label: 'SSC Board Archive', match: (q) => q.level === 'SSC' },
+  ];
+
+  const trackMap = new Map<string, TrackAcc>(
+    trackConfigs.map((c) => [
+      c.id,
+      {
+        trackId: c.id,
+        label: c.label,
+        total: 0,
+        datedTotal: 0,
+        undatedTotal: 0,
+        minYear: null,
+        maxYear: null,
+        subjects: new Map(),
+      },
+    ])
+  );
+
+  for (const q of all) {
+    const isDated = Number.isInteger(q.year) && q.year >= 1995 && q.year <= 2027;
+    if (isDated) {
+      datedTotal++;
+      if (q.year >= 2000 && q.year <= 2026) {
+        const row = yearMap.get(q.year)!;
+        if (q.board === 'BUET') row.BUET++;
+        else if (q.level === 'Engineering') row.OtherEng++;
+        else if (q.level === 'Medical') row.Medical++;
+        else if (q.level === 'HSC') row.HSC++;
+        else if (q.level === 'DU') row.DU++;
+        else if (q.level === 'SSC') row.SSC++;
+        else row.OtherUni++;
+        row.total++;
+      }
+    } else {
+      undatedCorpusCount++;
+    }
+
+    for (const cfg of trackConfigs) {
+      if (!cfg.match(q)) continue;
+      const acc = trackMap.get(cfg.id)!;
+      acc.total++;
+      if (isDated) {
+        acc.datedTotal++;
+        acc.minYear = acc.minYear === null ? q.year : Math.min(acc.minYear, q.year);
+        acc.maxYear = acc.maxYear === null ? q.year : Math.max(acc.maxYear, q.year);
+      } else {
+        acc.undatedTotal++;
+      }
+
+      let subAcc = acc.subjects.get(q.subject);
+      if (!subAcc) {
+        subAcc = { total: 0, mcq: 0, cq: 0, written: 0, minYear: null, maxYear: null };
+        acc.subjects.set(q.subject, subAcc);
+      }
+      subAcc.total++;
+      if (q.type === 'MCQ') subAcc.mcq++;
+      else if (q.type === 'CQ') subAcc.cq++;
+      else subAcc.written++;
+      if (isDated) {
+        subAcc.minYear = subAcc.minYear === null ? q.year : Math.min(subAcc.minYear, q.year);
+        subAcc.maxYear = subAcc.maxYear === null ? q.year : Math.max(subAcc.maxYear, q.year);
+      }
+    }
+  }
+
+  const tracks: TrackCoverageSummary[] = trackConfigs.map((cfg) => {
+    const acc = trackMap.get(cfg.id)!;
+    const subjects: TrackSubjectStat[] = Array.from(acc.subjects.entries())
+      .map(([subject, s]) => ({
+        subject,
+        ...s,
+      }))
+      .sort((a, b) => b.total - a.total);
+    return {
+      trackId: acc.trackId,
+      label: acc.label,
+      total: acc.total,
+      datedTotal: acc.datedTotal,
+      undatedTotal: acc.undatedTotal,
+      minYear: acc.minYear,
+      maxYear: acc.maxYear,
+      subjects,
+    };
+  });
+
+  return {
+    total: all.length,
+    datedTotal,
+    undatedCorpusCount,
+    years: Array.from(yearMap.values()),
+    tracks,
+  };
+}
+
 function toSpreadsheetRow(q: QuestionItem) {
   const prompt =
     q.type === 'MCQ'
@@ -394,7 +639,7 @@ function toSpreadsheetRow(q: QuestionItem) {
     batch: q.batch ?? (q.level === 'SSC' ? 'SSC' : 'HSC'),
     department: q.department ?? 'Common',
     subject: q.subject,
-    year: q.year,
+    year: q.year > 0 ? q.year : 'Corpus',
     board_or_uni: q.board,
     track: q.level,
     type: q.type,
